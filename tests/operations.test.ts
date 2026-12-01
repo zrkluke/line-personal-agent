@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { script } from '../examples/synthetic.js';
+import { assess } from '../src/agent.js';
+import { Rejected, request, type Archive } from '../src/domain.js';
+import { click, propose, setup, turn } from './helpers.js';
+
+test('同一事件重開後取回不可變提案，批准後重播回操作狀態', async t => {
+  const first = setup(t);
+  const saved = await propose(first.service);
+  first.close();
+  const { service } = first.connect();
+  const replayModel = script();
+  const replay = await assess(service, turn, replayModel);
+  assert.equal(replay.kind, 'pending');
+  assert.deepEqual(replay.proposal, saved);
+  assert.equal(replayModel.doGenerateCalls.length, 0);
+  const changed = await assess(service, { ...turn, prompt: '不同訊息' }, script());
+  assert.equal(changed.kind, 'unfinished');
+  assert.match(changed.reason, /不同內容/);
+  const approved = service.approve(click(saved));
+  assert.equal(approved.state, 'prepared');
+  const replayed = await assess(service, turn, script());
+  assert.equal(replayed.kind, 'recorded');
+  assert.deepEqual(replayed.operation, approved);
+  assert.deepEqual(service.approve(click(saved)), approved);
+  assert.throws(() => service.approve({ ...click(saved), revision: 2 }), /不同內容/);
+});
+
+test('他人、舊卡片版本、過期提案均不能批准', async t => {
+  const { service, db, clock } = setup(t);
+  const saved = await propose(service);
+  assert.throws(() => service.approve({ ...click(saved), actorId: 'lawyer-b' }), Rejected);
+  assert.throws(() => service.approve({ ...click(saved), revision: 2, eventId: 'old' }), Rejected);
+  clock.now = saved.expiresAt;
+  assert.throws(() => service.approve({ ...click(saved), eventId: 'expired' }), Rejected);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
+});
+
+for (const [name, change] of Object.entries({
+  '撤回來源': "UPDATE sources SET active=0 WHERE sourceId='source-a'",
+  '來源版本變更': "UPDATE sources SET excerpt='新合成內容',version=2 WHERE sourceId='source-a'",
+  '撤銷案件權限': "DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'",
+  '撤銷來源權限': "DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'",
+  '固定目的地改變': "UPDATE cases SET destination='different' WHERE caseId='case-a'",
+})) {
+  test(name + '會阻擋批准與已入列操作的派送', async t => {
+    const { service, db } = setup(t);
+    const p1 = await propose(service);
+    const p2 = await propose(service, 'request-2');
+    const prepared = service.approve(click(p1));
+    db.exec(change);
+    assert.throws(() => service.approve({ ...click(p2), eventId: 'second-click' }), Rejected);
+    let sends = 0;
+    const result = await service.dispatch(prepared.operationKey, async () => {
+      sends++; return { state: 'succeeded', receipt: 'unexpected' };
+    });
+    assert.equal(result.state, 'blocked');
+    assert.equal(sends, 0);
+  });
+}
+
+test('已拒絕事件重送維持原結果，新事件可在恢復授權後確認', async t => {
+  const { service, db } = setup(t);
+  const p = await propose(service);
+  db.exec("UPDATE sources SET active=0 WHERE sourceId='source-a'");
+  assert.throws(() => service.approve(click(p)), Rejected);
+  db.exec("UPDATE sources SET active=1 WHERE sourceId='source-a'");
+  assert.throws(() => service.approve(click(p)), Rejected);
+  assert.equal(service.approve({ ...click(p), eventId: 'new-click' }).state, 'prepared');
+});
+
+test('已入列仍會檢查到期時間', async t => {
+  const { service, clock } = setup(t);
+  const p = await propose(service);
+  const op = service.approve(click(p));
+  clock.now = p.expiresAt;
+  let sends = 0;
+  const blocked = await service.dispatch(op.operationKey, async () => {
+    sends++; return { state: 'succeeded', receipt: 'unexpected' };
+  });
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(sends, 0);
+});
+
+test('不同事件提出相同歸檔，批准仍共用一筆操作', async t => {
+  const { service, db } = setup(t);
+  const a = await propose(service);
+  const b = await propose(service, 'request-2');
+  assert.notEqual(a.proposalId, b.proposalId);
+  const op = service.approve(click(a));
+  const duplicate = service.approve({ ...click(b), eventId: 'approve-2' });
+  assert.deepEqual(op, duplicate);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 1);
+});
+
+for (const disposition of ['succeeded', 'failed', 'unknown', 'throws'] as const) {
+  test(disposition + '：重開連線或重複派送均不再呼叫歸檔端', async t => {
+    const first = setup(t);
+    const saved = await propose(first.service);
+    const { operationKey } = first.service.approve(click(saved));
+    const sent: Parameters<Archive>[0][] = [];
+    const archive: Archive = async request => {
+      sent.push(request);
+      if (disposition === 'throws') throw new Error('外部連線中斷');
+      if (disposition === 'succeeded') return { state: 'succeeded', receipt: '合成收據' };
+      return { state: disposition, detail: '合成端回覆' };
+    };
+    const result = await first.service.dispatch(operationKey, archive);
+    assert.equal(result.state, disposition === 'throws' ? 'unknown' : disposition);
+    first.close();
+    const reopened = first.connect().service;
+    const other = await propose(reopened, 'request-b', 'lawyer-b');
+    assert.deepEqual(reopened.approve({ ...click(other), eventId: 'approve-b' }), result);
+    assert.deepEqual(await reopened.dispatch(operationKey, archive), result);
+    assert.deepEqual(sent, [{
+      operationKey, caseId: saved.caseId, sourceId: saved.sourceId,
+      sourceVersion: saved.sourceVersion, destination: saved.destination,
+    }]);
+  });
+}
+
+test('第二條連線看見仍在派送的工作者，不搶領也不標記未知', async t => {
+  const first = setup(t);
+  const saved = await propose(first.service);
+  const op = first.service.approve(click(saved));
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  const archive: Archive = async () => {
+    calls++;
+    await gate.promise;
+    return { state: 'succeeded', receipt: 'receipt' };
+  };
+  const running = first.service.dispatch(op.operationKey, archive);
+  const other = first.connect().service;
+  try {
+    assert.equal((await other.dispatch(op.operationKey, archive)).state, 'dispatching');
+  } finally {
+    gate.resolve();
+  }
+  assert.equal((await running).state, 'succeeded');
+  assert.equal(other.status(op.operationKey).state, 'succeeded');
+  assert.equal(calls, 1);
+});
+
+async function startWorker(t: TestContext, job: unknown) {
+  const child = fork(new URL('./worker.ts', import.meta.url), [JSON.stringify(job)], {
+    execArgv: ['--import','tsx'], stdio: ['ignore','ignore','inherit','ipc'],
+  });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const exit = once(child, 'exit');
+  const ready = await Promise.race([once(child, 'message'), exit]);
+  assert.equal(ready[0], 'ready');
+  return { child, exit };
+}
+
+test('兩個獨立行程同時批准，在 SQLite 最多建立一筆操作', { timeout: 15_000 }, async t => {
+  const { service, file, db } = setup(t);
+  const p = await propose(service);
+  const workers = await Promise.all(['a','b'].map(eventId =>
+    startWorker(t, { kind: 'approve', file, click: { ...click(p), eventId } })));
+  const responses = workers.map(({ child }) => once(child, 'message'));
+  for (const { child } of workers) child.send('go');
+  const [a, b] = await Promise.all(responses);
+  assert.deepEqual(a, b);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 1);
+  for (const { exit } of workers) assert.equal((await exit)[0], 0);
+});
+
+test('歸檔端已有收據但工作者死亡，重開後保留待核對且不再派送', { timeout: 15_000 }, async t => {
+  const first = setup(t);
+  const p = await propose(first.service);
+  const op = first.service.approve(click(p));
+  first.close();
+  const receiptFile = join(first.folder, 'external-receipts.txt');
+  const { child, exit } = await startWorker(t, { kind: 'crash', file: first.file, key: op.operationKey, receiptFile });
+  child.send('go');
+  assert.equal((await exit)[0], 21);
+  const recovered = first.connect().service;
+  let calls = 0;
+  const archive: Archive = async () => { calls++; return { state: 'succeeded', receipt: 'unexpected' }; };
+  assert.equal((await recovered.dispatch(op.operationKey, archive)).state, 'unknown');
+  assert.equal((await recovered.dispatch(op.operationKey, archive)).state, 'unknown');
+  assert.equal(calls, 0);
+  assert.equal(readFileSync(receiptFile, 'utf8'), op.operationKey + '\n');
+});
+
+for (const reason of ['撤權', '過期']) {
+  test('同一操作有兩位批准人，第一位' + reason + '後仍可派送', async t => {
+    const { db, service, clock } = setup(t);
+    const a = await propose(service);
+    const op = service.approve(click(a));
+    clock.now += 1_000;
+    const b = await propose(service, 'request-b', 'lawyer-b');
+    assert.deepEqual(service.approve({ ...click(b), eventId: 'approve-b' }), op);
+    if (reason === '過期') clock.now = a.expiresAt;
+    else db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'");
+
+    const sent: Parameters<Archive>[0][] = [];
+    const result = await service.dispatch(op.operationKey, async request => {
+      sent.push(request);
+      return { state: 'succeeded', receipt: '合成收據' };
+    });
+    assert.equal(result.state, 'succeeded');
+    assert.deepEqual(sent, [{
+      operationKey: op.operationKey, caseId: b.caseId, sourceId: b.sourceId,
+      sourceVersion: b.sourceVersion, destination: b.destination,
+    }]);
+  });
+}
+
+test('派送被擋後，只有新的有效批准事件可重新排入', async t => {
+  const { db, service } = setup(t);
+  const a = await propose(service);
+  const op = service.approve(click(a));
+  db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'");
+  let calls = 0;
+  const archive: Archive = async () => {
+    calls++;
+    return { state: 'succeeded', receipt: '合成收據' };
+  };
+  assert.equal((await service.dispatch(op.operationKey, archive)).state, 'blocked');
+  db.exec("INSERT INTO case_access VALUES ('lawyer-a','case-a')");
+  assert.equal(service.approve(click(a)).state, 'blocked');
+  assert.equal((await service.dispatch(op.operationKey, archive)).state, 'blocked');
+  assert.equal(calls, 0);
+  assert.equal(service.approve({ ...click(a), eventId: 'new-click' }).state, 'prepared');
+  assert.equal((await service.dispatch(op.operationKey, archive)).state, 'succeeded');
+  assert.equal(calls, 1);
+});
+
+test('重播前辨識保存提案與事件的操作者不一致', async t => {
+  const { service, db } = setup(t);
+  const saved = await propose(service);
+  db.prepare('UPDATE proposals SET actorId=? WHERE proposalId=?').run('lawyer-b', saved.proposalId);
+  assert.throws(() => service.begin(request.parse(turn)), Rejected);
+});

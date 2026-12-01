@@ -1,0 +1,26 @@
+{
+  "name": "line-personal-agent-offline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "demo": "tsx examples/demo.ts",
+    "smoke:workers-ai": "node --import tsx examples/workers-ai-live.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "3.0.97",
+    "ai": "7.0.186",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "4.0.39",
+    "@types/node": "24.19.4",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  }
+}

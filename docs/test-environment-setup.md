@@ -1,12 +1,28 @@
 # LINE 與 Google 測試環境設定
 
-更新日期：2026-11-03。此文件是設定順序與憑證保存規則；尚未建立雲端測試服務、填入憑證或完成 API 串接。
+更新日期：2026-12-02。此文件記錄帳號準備、測試進度與憑證保存規則。已部署過 Cloud Run 官方範例，尚未部署本專案程式或完成 LINE、Google API 串接。
 
 本輪使用既有的臺灣 LINE 官方帳號與 Google 個人帳號。Workspace 同樣納入研究、選型與支援規劃，目前因無法提供環境而延後實測。以下是本輪個人帳號的設定流程；未來接上 Workspace 時，另依組織政策與選用功能補充設定及驗收。框架研究與模擬測試可先做，實際 API 驗證前才需要完成以下設定。
 
 ## 已確認進度
 
-使用者於 2026-11-03 回報 LINE Messaging API 已啟用，能在 LINE Developers Console 開啟既有 Channel，且 Allow bot to join group chats 已啟用，不需要重新建立 Channel。Webhook、收訊、回覆及主動通知尚未實測；Google 測試專案與 OAuth 設定狀態待確認。
+以下依本次協作對話與使用者提供的截圖記錄，截至 2026-12-01 尚未重新登入後台核對。
+
+- LINE Messaging API 與 Allow bot to join group chats 已回報啟用。Webhook、收訊、回覆及主動通知尚未實測。
+- Google Cloud 測試專案為 `line-personal-agent-test`。使用者已回報啟用 Gmail、Drive、Calendar API，加入 OAuth 測試使用者，並儲存 `gmail.readonly`、`drive.file`、`calendar.events.owned` 三個範圍。登入信箱未記錄於 repo。
+- OAuth 用戶端、實際同意授權、權杖保存及更新尚未驗證。後台儲存範圍不代表程式已取得資料存取權。
+- Cloud Run 官方範例曾在 `asia-east1` 部署成功並開啟範例頁面。這僅驗證範例容器部署，不代表法務助理或 Google 回呼已實作。
+- 使用者已明確要求不付費。曾建議刪除範例與停用此測試專案的帳單，但尚未收到完成回報；目前費用、服務是否仍存在及帳單是否已停用均未核對。
+
+## Cloudflare 本輪進度（2026-12-02）
+
+使用者已透過 GitHub 登入，截圖確認 Workers Free Active 且沒有付款方式，建立本帳號的 Workers AI Read/Edit token，並保存至原專案的 .env。真實 API 已接通，案件查詢修正後的四個合成案例通過既定驗收；有限範圍與仍存的模型缺口見 [查詢流程修正紀錄](query-flow-verification.md)。密鑰與帳號識別碼未寫入此文件。
+
+## 目前先做開發，不再提前建立部署資源
+
+開發與測試以零新增費用為限制。不將「有免費額度、超額自動計費」當作符合要求；預算提醒也不能代替停止收費。僅調整本測試專案，不關閉共用帳單帳戶或變更其他 n8n 專案。
+
+先完成 [下一階段推進順序](research-plan.md#下一階段推進順序)，有可執行的最小程式後，再於確認過的免費方案部署。實際服務網址與回呼路由確定後，才建立 OAuth 用戶端、填入重新導向網址及設定 LINE webhook。以下帳號設定步驟保留作為串接時的參考。
 
 ## 公開 repo 可以放什麼
 
@@ -21,11 +37,11 @@
 
 repo 已加入 `.gitignore` 與 [空白設定範本](../.env.example)。`.gitignore` 只協助排除未追蹤檔案，不提供加密，也不會移除已追蹤檔案或歷史紀錄中的內容。不要用 `git add -f` 加入被忽略的憑證。
 
-目前沒有應用程式或 `.env` 載入機制；範本僅先列出預計使用的欄位。雲端部署時由執行環境注入密鑰，不把 `.env` 放進部署包或容器映像。GitHub Actions 的 secrets 用於工作流程；它們不會自動成為雲端服務的執行環境設定。
+目前已有 [離線程式原型](offline-prototype.md)，不需要密鑰。新增的 Workers AI 真實測試入口會直接解析專案 `.env` 的兩個 Cloudflare 欄位，其他串接欄位仍是預留範本。雲端部署時由執行環境注入密鑰，不把 `.env` 放進部署包或容器映像。GitHub Actions 的 secrets 用於工作流程；它們不會自動成為雲端服務的執行環境設定。
 
 ## 一起設定的順序
 
-1. 先確認 Git 排除規則與合成測試資料。若要做本機測試，再將 `.env.example` 複製為 `.env`，由帳號持有人直接填值。不要把密鑰貼到對話、issue、文件或截圖。
+1. 先確認 Git 排除規則與合成測試資料。離線示範不需要 `.env`。待程式接上實際服務及設定載入機制後，才由帳號持有人直接填入測試密鑰。不要把密鑰貼到對話、issue、文件或截圖。
 2. 準備雲端測試服務與 HTTPS 網址。部署平台尚未定案；網址確認後，才能填入實際的 LINE webhook 與 Google OAuth 重新導向網址。也可以先準備帳號與 Google Cloud 專案，稍後再設定網址。
 3. 若 Messaging API 尚未啟用，先確認 Provider 歸屬，再於既有 LINE 官方帳號啟用。本專案使用者已回報啟用，直接確認能管理既有 Channel。需要串接時，把 Channel secret 與 Channel access token 直接存入秘密管理服務。測試服務就緒後設定 webhook、驗證簽章及群組互動，先用私人測試群組驗證收訊、回覆與主動通知。[LINE 設定文件](https://developers.line.biz/en/docs/messaging-api/getting-started/)
 4. 建立 Google Cloud 測試專案，啟用 Gmail API、Drive API 與 Calendar API。設定 External OAuth 同意畫面，將自己的個人帳號列為測試使用者。建立 Web application OAuth client，填入測試服務實際使用的重新導向網址。使用者 OAuth 與雲端服務的身分分開管理，詳細權限見 [Google 整合研究](google-integration-research.md)。

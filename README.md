@@ -6,11 +6,19 @@
 
 [框架與雲端部署研究計畫](docs/research-plan.md) 記錄法務助理需求、全部 13 個評估選項、雲端部署限制、研究步驟與目前進度。
 
-第一輪成果可先看 [13 個框架比較](docs/framework-comparison.md)，再看 [LINE API 限制](docs/line-api-research.md)、[Google 授權](docs/google-integration-research.md)、[需求與驗收](docs/requirements-and-acceptance.md) 及 [雲端部署](docs/cloud-deployment-research.md)。目前完成文件研究，原型與實際 API 驗證尚未執行。
+第一輪成果可先看 [13 個框架比較](docs/framework-comparison.md)，再看 [LINE API 限制](docs/line-api-research.md)、[Google 授權](docs/google-integration-research.md)、[需求與驗收](docs/requirements-and-acceptance.md) 及 [雲端部署](docs/cloud-deployment-research.md)。目前已完成文件研究與第一版離線程式驗證，LINE 與 Google 的實際 API 串接尚未完成。
 
 Google 個人帳號與 Workspace 都納入研究、選型與支援規劃。本輪先用個人帳號實測；Workspace 因目前無法提供測試環境，保留相容性研究與後續實測項目，不以個人帳號結果宣稱 Workspace 已驗證。
 
 實際串接前請依 [LINE 與 Google 測試環境設定](docs/test-environment-setup.md) 準備帳號、雲端網址與憑證。公開 repo 只保存 [空白設定範本](.env.example)；實際密鑰與私人資料依 `.gitignore` 排除，雲端改由秘密管理服務提供。
+
+架構採 [單一 Agent loop 搭配工具](docs/agent-design.md)，後端掌管權限、待確認提案及防重操作。第一版使用 TypeScript、AI SDK 官方模型替身與本機 SQLite，可執行查案件、讀來源、提出歸檔、重開資料庫及批准後模擬執行。最初版本於 2026-12-01 通過型別檢查、39 項測試與示範。
+
+依 [離線原型指南](docs/offline-prototype.md) 執行 `npm ci --ignore-scripts`、`npm run check`、`npm test` 與 `npm run demo`。測試及示範不需要密鑰，不呼叫模型或雲端服務。資料是預先綁定案件的合成片段，不能據此宣稱真實模型已能辨案。
+
+[實作技術與平台評估](docs/technology-platform-evaluation.md) 仍以 Cloudflare 免費方案作部署候選，Netlify 作備選。本專案尚未部署，LINE、Google 與 D1 整合及真實模型正式品質仍未驗收。
+
+2026-12-02 已在原專案接通 Workers AI 真實 API。首次測試失敗後，修正了案件編號查詢與工具指示，目前 57 項離線測試及同一組四個真實模型合成案例通過。案件矛盾仍由後端拒絕，不能視為模型總能正確辨案。詳見 [查詢流程修正紀錄](docs/query-flow-verification.md)，前階段失敗結果保留於 [Workers AI 驗證紀錄](docs/workers-ai-verification.md)。
 
 ## pstack 技能
 

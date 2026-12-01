@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { TestContext } from 'node:test';
+import { assess } from '../src/agent.js';
+import { CaseService } from '../src/case-service.js';
+import { find, read, script, seed, suggest } from '../examples/synthetic.js';
+
+export const turn = { actorId: 'lawyer-a', eventId: 'request-1', prompt: '請整理合成補件 source-a。' };
+
+export function setup(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), 'agent-test-'));
+  const file = join(folder, 'case.sqlite');
+  const connections = new Set<DatabaseSync>();
+  const clock = { now: 100_000 };
+  function connect() {
+    const db = new DatabaseSync(file);
+    connections.add(db);
+    const service = new CaseService(db, () => clock.now);
+    return { db, service, close: () => { db.close(); connections.delete(db); } };
+  }
+  const opened = connect();
+  seed(opened.db);
+  t.after(() => {
+    for (const db of connections) db.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  return { ...opened, folder, file, clock, connect };
+}
+
+export async function propose(service: CaseService, eventId = turn.eventId, actorId = turn.actorId) {
+  const result = await assess(service, { ...turn, eventId, actorId }, script(find(), read(), suggest()));
+  assert.equal(result.kind, 'pending', JSON.stringify(result));
+  return result.proposal;
+}
+
+export const click = (p: Awaited<ReturnType<typeof propose>>) => ({
+  actorId: p.actorId, eventId: 'approve-1', proposalId: p.proposalId, revision: p.revision,
+});

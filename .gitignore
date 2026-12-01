@@ -20,3 +20,5 @@ tokens.json
 /.local/
 /private-test-data/
 /.audit/
+node_modules/
+dist/
