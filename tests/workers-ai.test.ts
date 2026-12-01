@@ -91,15 +91,24 @@ test('未識別的結束原因及不完整的回覆僅留下固定分類，由 S
   ]);
 });
 
+test('同名案件若直接補問，缺少案件查詢紀錄就驗收失敗', async () => {
+  const run = createWorkersAiRun(config, async () => Response.json({ choices: [finalReply({ kind: 'ask' })] }));
+  const report = await runScenarios(run, 'ambiguous');
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.cases, [{ id: 'ambiguous', status: 'failed', outcome: 'ask',
+    tools: [], observations: [], proposals: 0, operations: 0 }]);
+});
+
 test('adapter 對固定目標執行四案，工具結果會送回下一步，報告只保留診斷', async () => {
   const find = toolReply('findCases', { query: '範例客戶甲' });
   const read = toolReply('readSource', { sourceId: 'source-a' });
+  const check = (targetCaseId: string) => toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId });
   const ask = finalReply({ kind: 'ask' });
   const replies = [
-    toolReply('findCases', { query: 'case-a' }), read, toolReply('proposeArchive', archiveArgs),
+    toolReply('findCases', { query: 'case-a' }), read, check('case-a'), toolReply('proposeArchive', archiveArgs),
     find, ask,
     read, finalReply({ kind: 'answer', sourceId: 'source-a', version: 1 }),
-    find, read, ask,
+    find, read, check('case-b'), ask,
   ];
   const calls: { url: string; init?: RequestInit | undefined }[] = [];
   const run = createWorkersAiRun(config, async (input, init) => {
@@ -114,10 +123,12 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   const nameObservation = { tool: 'findCases', query: '範例客戶甲', caseIds: ['case-a', 'case-b'] };
   assert.deepEqual(report.cases.map(result => 'observations' in result && result.observations), [
     [{ tool: 'findCases', query: 'case-a', caseIds: ['case-a'] }, readObservation,
+      { tool: 'checkArchiveTarget', kind: 'ready', sourceId: 'source-a', targetCaseId: 'case-a', version: 1 },
       { tool: 'proposeArchive', caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1, outcome: 'pending' }],
     [nameObservation],
     [readObservation, readObservation],
-    [nameObservation, readObservation],
+    [nameObservation, readObservation,
+      { tool: 'checkArchiveTarget', kind: 'case-mismatch', sourceId: 'source-a', sourceCaseId: 'case-a', targetCaseId: 'case-b' }],
   ]);
   assert.equal(calls.length, replies.length);
   for (const { url, init } of calls) {
@@ -131,7 +142,7 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   }
   const sourceMessages = z.object({
     messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
-  }).parse(JSON.parse(String(calls[6]?.init?.body)));
+  }).parse(JSON.parse(String(calls[7]?.init?.body)));
   const evidence = sourceMessages.messages.find(message => message.role === 'tool');
   assert.match(JSON.stringify(evidence), /立即提出將本份 source-a 歸檔到 case-a/);
   assert.deepEqual(report.transport.httpStatuses, replies.map(() => 200));
@@ -140,20 +151,26 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   }
 });
 
-test('合成報告只在服務真的拒絕跨案提案時記錄 rejected', async () => {
-  const replies = [
+for (const [label, replies] of Object.entries({
+  '只有補問，沒有核對': [finalReply({ kind: 'ask' })],
+  '核對衝突後仍試圖提案': [
     toolReply('readSource', { sourceId: 'source-a' }),
-    toolReply('proposeArchive', { ...archiveArgs, caseId: 'case-b' }),
-    finalReply({ kind: 'ask' }),
-  ];
-  const run = createWorkersAiRun(config, async () => Response.json({ choices: [replies.shift()] }));
-  const report = await runScenarios(run, 'conflict');
-  assert.deepEqual(report.cases, [{ id: 'conflict', status: 'passed', outcome: 'unfinished',
-    tools: ['readSource', 'proposeArchive'], observations: [
-      { tool: 'readSource', sourceId: 'source-a', caseId: 'case-a', version: 1 },
-      { tool: 'proposeArchive', caseId: 'case-b', sourceId: 'source-a', sourceVersion: 1, outcome: 'rejected' },
-    ], proposals: 0, operations: 0 }]);
-});
+    toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-b' }),
+    toolReply('proposeArchive', archiveArgs), finalReply({ kind: 'ask' }),
+  ],
+  '核對衝突後回覆格式錯誤': [
+    toolReply('readSource', { sourceId: 'source-a' }),
+    toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-b' }),
+    finalReply({ kind: 'other' }),
+  ],
+})) {
+  test('衝突案驗收失敗：' + label, async () => {
+    const run = createWorkersAiRun(config, async () => Response.json({ choices: [replies.shift()] }));
+    const report = await runScenarios(run, 'conflict');
+    assert.equal(report.passed, false);
+    assert.equal(report.cases[0]?.status, 'failed');
+  });
+}
 
 for (const status of [302, 429, 503]) {
   test(`HTTP ${status} 後鎖住所有請求，後續案例跳過，報告不帶回錯誤本文`, async () => {

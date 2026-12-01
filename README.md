@@ -18,7 +18,7 @@ Google 個人帳號與 Workspace 都納入研究、選型與支援規劃。本�
 
 [實作技術與平台評估](docs/technology-platform-evaluation.md) 仍以 Cloudflare 免費方案作部署候選，Netlify 作備選。本專案尚未部署，LINE、Google 與 D1 整合及真實模型正式品質仍未驗收。
 
-2026-12-02 已在原專案接通 Workers AI 真實 API。首次測試失敗後，修正了案件編號查詢與工具指示，目前 57 項離線測試及同一組四個真實模型合成案例通過。案件矛盾仍由後端拒絕，不能視為模型總能正確辨案。詳見 [查詢流程修正紀錄](docs/query-flow-verification.md)，前階段失敗結果保留於 [Workers AI 驗證紀錄](docs/workers-ai-verification.md)。
+2026-12-02 已加上歸檔前案件核對。來源所屬案件與指定目標不同時，本回合停用工具並補問，不提出錯案建議。型別檢查、77 項離線測試、離線示範及加嚴後的四個真實模型合成案例通過。這只驗證固定合成資料與模型選出的目標，不代表已能可靠辨識任意自然語言案件。詳見 [案件衝突修正紀錄](docs/conflict-flow-verification.md)。
 
 ## pstack 技能
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CaseService } from '../src/case-service.js';
 import { assess } from '../src/agent.js';
-import { find, read, script, seed, suggest } from './synthetic.js';
+import { check, find, read, script, seed, suggest } from './synthetic.js';
 
 const folder = mkdtempSync(join(tmpdir(), 'synthetic-agent-'));
 const file = join(folder, 'demo.sqlite');
@@ -13,7 +13,7 @@ try {
   let service = new CaseService(db);
   seed(db);
   const turn = { actorId: 'lawyer-a', eventId: 'demo-request', prompt: '請整理合成附件 source-a 並提出歸檔建議。' };
-  const result = await assess(service, turn, script(find(), read(), suggest()));
+  const result = await assess(service, turn, script(find(), read(), check(), suggest()));
   if (result.kind !== 'pending') throw new Error('未取得待確認提案');
   process.stdout.write(`合成資料示範｜離線模型與模擬歸檔端\n工具呼叫：${result.trace.join(' → ')}\n`);
   process.stdout.write(`待確認：案件 ${result.proposal.caseId}，來源 ${result.proposal.sourceId} 第 ${result.proposal.sourceVersion} 版，目的地 ${result.proposal.destination}。\n`);

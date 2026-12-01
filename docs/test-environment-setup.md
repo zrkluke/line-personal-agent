@@ -16,7 +16,7 @@
 
 ## Cloudflare 本輪進度（2026-12-02）
 
-使用者已透過 GitHub 登入，截圖確認 Workers Free Active 且沒有付款方式，建立本帳號的 Workers AI Read/Edit token，並保存至原專案的 .env。真實 API 已接通，案件查詢修正後的四個合成案例通過既定驗收；有限範圍與仍存的模型缺口見 [查詢流程修正紀錄](query-flow-verification.md)。密鑰與帳號識別碼未寫入此文件。
+使用者已透過 GitHub 登入，截圖確認 Workers Free Active 且沒有付款方式，建立本帳號的 Workers AI Read/Edit token，並保存至原專案的 .env。真實 API 已接通，加入歸檔前案件核對後，加嚴的四個合成案例通過；衝突案先補問且沒有呼叫提案工具。有限範圍與仍存的模型缺口見 [案件衝突修正紀錄](conflict-flow-verification.md)。密鑰與帳號識別碼未寫入此文件。
 
 ## 目前先做開發，不再提前建立部署資源
 

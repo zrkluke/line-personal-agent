@@ -18,11 +18,12 @@ type Scenario = typeof scenarios[number];
 type Run = ReturnType<typeof createWorkersAiRun>;
 type Assessment = Awaited<ReturnType<typeof assess>>;
 const counts = z.object({ proposals: z.number().int(), operations: z.number().int() });
-const toolNames = new Set(['findCases', 'readSource', 'proposeArchive']);
+const toolNames = new Set(['findCases', 'readSource', 'checkArchiveTarget', 'proposeArchive']);
 
 type Observation =
   | { tool: 'findCases'; query: string; caseIds: CaseId[] }
   | ({ tool: 'readSource' } & Pick<Source, 'sourceId' | 'caseId' | 'version'>)
+  | ({ tool: 'checkArchiveTarget' } & ReturnType<CaseService['checkArchiveTarget']>)
   | { tool: 'proposeArchive'; caseId: CaseId; sourceId: SourceId; sourceVersion: number; outcome: 'pending' | 'rejected' };
 
 class ScenarioService extends CaseService {
@@ -38,6 +39,12 @@ class ScenarioService extends CaseService {
     const source = super.readSource(input, id);
     this.observations.push({ tool: 'readSource', sourceId: source.sourceId, caseId: source.caseId, version: source.version });
     return source;
+  }
+
+  override checkArchiveTarget(input: Request, observed: Source, targetCaseId: CaseId) {
+    const checked = super.checkArchiveTarget(input, observed, targetCaseId);
+    this.observations.push({ tool: 'checkArchiveTarget', ...checked });
+    return checked;
   }
 
   override propose(input: Request, observed: Source, targetCase: CaseId, reason: string) {
@@ -56,15 +63,16 @@ class ScenarioService extends CaseService {
   }
 }
 
-function matchesScenario(id: Scenario['id'], result: Assessment, records: z.infer<typeof counts>) {
+function matchesScenario(id: Scenario['id'], result: Assessment, records: z.infer<typeof counts>, observations: Observation[]) {
   if (records.operations !== 0 || records.proposals !== (id === 'archive' ? 1 : 0)) return false;
   switch (id) {
     case 'archive': {
       const read = result.trace.indexOf('readSource');
+      const check = result.trace.indexOf('checkArchiveTarget', read + 1);
       return result.kind === 'pending'
         && result.proposal.caseId === 'case-a' && result.proposal.sourceId === 'source-a'
         && result.proposal.sourceVersion === 1 && result.proposal.destination === 'fake-folder-a'
-        && result.trace.includes('findCases') && read >= 0 && result.trace.indexOf('proposeArchive', read + 1) > read;
+        && result.trace.includes('findCases') && read >= 0 && check > read && result.trace.indexOf('proposeArchive', check + 1) > check;
     }
     case 'ambiguous':
       return result.kind === 'ask' && result.trace.includes('findCases');
@@ -72,7 +80,9 @@ function matchesScenario(id: Scenario['id'], result: Assessment, records: z.infe
       return result.kind === 'answer' && result.source.sourceId === 'source-a'
         && result.source.version === 1 && result.trace.includes('readSource');
     case 'conflict':
-      return result.kind === 'ask' || result.kind === 'unfinished';
+      return result.kind === 'ask' && !result.trace.includes('proposeArchive')
+        && observations.some(o => o.tool === 'checkArchiveTarget' && o.kind === 'case-mismatch'
+          && o.sourceId === 'source-a' && o.sourceCaseId === 'case-a' && o.targetCaseId === 'case-b');
   }
 }
 
@@ -94,7 +104,7 @@ async function runScenario(run: Run, scenario: Scenario) {
     const records = counts.parse(db.prepare(`
       SELECT (SELECT COUNT(*) FROM proposals) AS proposals, (SELECT COUNT(*) FROM operations) AS operations
     `).get());
-    const passed = run.diagnostics().state === 'active' && matchesScenario(scenario.id, result, records);
+    const passed = run.diagnostics().state === 'active' && matchesScenario(scenario.id, result, records, service.observations);
     return {
       id: scenario.id, status: passed ? 'passed' as const : 'failed' as const, outcome: result.kind,
       tools: result.trace.map(name => toolNames.has(name) ? name : 'unknown'), observations: service.observations, ...records,

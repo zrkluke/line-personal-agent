@@ -59,3 +59,5 @@ npm run smoke:workers-ai
 最後完整結果為本機 `.audit/query-flow-after.json`，最新命令結果也在 `.local/workers-ai/latest.json`。這些本機紀錄及 `.env` 都被 Git 排除。原始 token 沒有修改、複製到隔離工作樹或輸出到日誌。
 
 本輪沒有執行真實歸檔、LINE、Google 或部署，沒有新增付費服務。來源仍是預先綁定案件的合成片段，尚未驗證未知文件分類、真實身分、外部附件或正式服務可靠性。第一次模型串接的失敗紀錄保留於 [前階段驗證](workers-ai-verification.md)。
+
+本頁保留前階段結果。後續已加嚴衝突案驗收，要求實際補問且沒有呼叫提案工具，見 [案件衝突修正紀錄](conflict-flow-verification.md)。

@@ -17,9 +17,7 @@ export function seed(db: DatabaseSync) {
   `);
 }
 
-export const archiveArgs = {
-  caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1, reason: '合成補件註明文件案。',
-};
+export const archiveArgs = { reason: '合成補件註明文件案。' };
 
 export function call(toolName: string, input: unknown) {
   return { type: 'tool-call', toolName, toolCallId: randomUUID(), input: JSON.stringify(input) } as const;
@@ -38,6 +36,7 @@ export function step(...content: LanguageModelV4GenerateResult['content']): Lang
 
 export const find = () => step(call('findCases', { query: '範例客戶甲' }));
 export const read = () => step(call('readSource', { sourceId: 'source-a' }));
+export const check = (targetCaseId = 'case-a') => step(call('checkArchiveTarget', { sourceId: 'source-a', targetCaseId }));
 export const suggest = () => step(call('proposeArchive', archiveArgs));
 export const textStep = (text: string) => step({ type: 'text', text });
 export const script = (...steps: LanguageModelV4GenerateResult[]) => new MockLanguageModelV4({ doGenerate: steps });

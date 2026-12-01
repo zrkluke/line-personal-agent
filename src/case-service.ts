@@ -118,17 +118,36 @@ export class CaseService {
     }
   }
 
+  private validateRead(input: Request, observed: Source) {
+    this.bindRequest(input);
+    const read = this.#reads.get(observed);
+    if (!read || read.eventId !== input.eventId || read.actorId !== input.actorId || read.prompt !== input.prompt) {
+      throw new Rejected('本回合尚未讀取這個來源');
+    }
+    const current = this.lookupSource(input.actorId, observed.sourceId);
+    if (current.version !== observed.version || current.caseId !== observed.caseId) {
+      throw new Rejected('案件或來源版本不符');
+    }
+    return current;
+  }
+
+  checkArchiveTarget(input: Request, observed: Source, targetCaseId: CaseId) {
+    return this.transaction(() => {
+      const current = this.validateRead(input, observed);
+      if (current.caseId !== targetCaseId) {
+        const visible = this.db.prepare('SELECT 1 FROM case_access WHERE actorId=? AND caseId=?')
+          .get(input.actorId, targetCaseId);
+        if (!visible) throw new Rejected('目標案件無法使用');
+        return { kind: 'case-mismatch', sourceId: current.sourceId, sourceCaseId: current.caseId, targetCaseId } as const;
+      }
+      return { kind: 'ready', sourceId: current.sourceId, targetCaseId: current.caseId, version: current.version } as const;
+    });
+  }
+
   propose(input: Request, observed: Source, targetCase: CaseId, reason: string): Proposal {
     return this.transaction(() => {
-      this.bindRequest(input);
-      const read = this.#reads.get(observed);
-      if (!read || read.eventId !== input.eventId || read.actorId !== input.actorId || read.prompt !== input.prompt) {
-        throw new Rejected('本回合尚未讀取這個來源');
-      }
-      const current = this.lookupSource(input.actorId, observed.sourceId);
-      if (current.version !== observed.version || current.caseId !== targetCase) {
-        throw new Rejected('案件或來源版本不符');
-      }
+      const current = this.validateRead(input, observed);
+      if (current.caseId !== targetCase) throw new Rejected('案件或來源版本不符');
       const previous = this.db.prepare('SELECT * FROM proposals WHERE eventId=?').get(input.eventId);
       if (previous) {
         const saved = proposal.parse(previous);
