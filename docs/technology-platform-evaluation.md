@@ -2,7 +2,13 @@
 
 查證日期：2026-12-01。範圍：實作語言、Agent SDK、託管、持久資料、背景工作、模型及資料政策。以下保留選型研究。後續已鎖定套件並完成 [離線原型驗證](offline-prototype.md)，2026-12-02 已確認 Workers Free 帳號並進行有限真實 API 合成測試，完整 Agent 驗收未通過，見 [實測紀錄](workers-ai-verification.md)。本專案尚未部署或完成外部整合。
 
-## 結論與採用條件
+## 目前決策
+
+2026-12-02 使用者確認可提供 OpenAI 或 OpenRouter API。模型選擇與託管分開，部署維持零新增費用目標，模型供應商與測試預算另外設定。目前優先驗證 Workers Free 加 SQLite Durable Object，沿用 TypeScript 與 AI SDK；D1 是儲存備案。Workers AI 模型品質不再是平台採用前提。完整責任分工、限制與實作順序見 [外部模型與部署設計](deployment-architecture.md)。
+
+## 先前結論與採用條件
+
+以下保留外部模型 API 尚未納入前的比較，舊有「模型與平台都必須免費」及 D1 優先順序由上方目前決策取代。
 
 本案已確認 [單一 Agent loop 加 tools](agent-design.md)。開發及測試要求零新增費用，正式部署只採雲端或託管。符合免費額度不等於已符合零扣款要求，必須核對實際帳號方案及每項依賴的超額行為。
 

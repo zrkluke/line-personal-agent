@@ -8,7 +8,7 @@
 
 第一輪成果可先看 [13 個框架比較](docs/framework-comparison.md)，再看 [LINE API 限制](docs/line-api-research.md)、[Google 授權](docs/google-integration-research.md)、[需求與驗收](docs/requirements-and-acceptance.md) 及 [雲端部署](docs/cloud-deployment-research.md)。目前已完成文件研究與第一版離線程式驗證，LINE 與 Google 的實際 API 串接尚未完成。
 
-本機補問接續與 LINE 收件原型已完成；入口先驗簽、核對白名單並保存事件，尚未串接 Agent 工作者或真實 LINE。下一步先處理繁中口語歸檔的過度補問，再設計收件後的工作處理、執行前重新授權與訊息收回；免費部署及真實 LINE、Google 串接仍待驗收。 詳見 [LINE 本機收件原型](docs/line-webhook-prototype.md)。
+本機補問接續與 LINE 收件原型已完成；入口先驗簽、核對白名單並保存事件，尚未串接 Agent 工作者或真實 LINE。使用者可提供 OpenAI 或 OpenRouter API，模型與託管分開選擇。下一步先驗證 Cloudflare Workers 搭配 SQLite Durable Object，再補使用者選案依據、持久工作與回覆交付。詳見 [外部模型與部署設計](docs/deployment-architecture.md)。
 
 [三種部署方案比較摘要](docs/cloud-deployment-research.md#三種部署方案比較摘要) 保存 2026-11-06 的月費假設。2026-11-09 曾建議 TypeScript、Node.js、LangGraph、Postgres 與 Docker，先 Render 再 Cloud Run。這是尚未實作的歷史研究，已由十二月的 TypeScript、AI SDK、本機 SQLite 單一 Agent 原型取代。M01 至 M08 保留為正式部署的後續驗收，不是目前本機原型的前置條件。[當時的元件分工](docs/cloud-deployment-research.md#目前建議的第一個原型) 保留供正式部署時比較。
 
@@ -24,7 +24,7 @@ Google 個人帳號與 Workspace 都納入研究、選型與支援規劃。本�
 
 依 [離線原型指南](docs/offline-prototype.md) 執行 `npm ci --ignore-scripts`、`npm run check`、`npm test` 與 `npm run demo`。測試及示範不需要密鑰，不呼叫模型或雲端服務。資料是預先綁定案件的合成片段，不能據此宣稱真實模型已能辨案。
 
-[實作技術與平台評估](docs/technology-platform-evaluation.md) 仍以 Cloudflare 免費方案作部署候選，Netlify 作備選。本專案尚未部署，LINE、Google 與 D1 整合及真實模型正式品質仍未驗收。
+[實作技術與平台評估](docs/technology-platform-evaluation.md) 保存先前選型研究；目前優先驗證 Cloudflare 免費託管與外部模型 API。部署、LINE、Google 整合及真實模型正式品質仍未驗收。
 
 2026-12-02 前一階段已加上歸檔前案件核對。來源所屬案件與指定目標不同時，本回合停用工具並補問，不提出錯案建議。當時型別檢查、77 項離線測試、離線示範及加嚴後的四個真實模型合成案例通過。這只驗證固定合成資料與模型選出的目標，不代表已能可靠辨識任意自然語言案件。歷史結果見 [案件衝突修正紀錄](docs/conflict-flow-verification.md)。
 
