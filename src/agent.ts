@@ -202,7 +202,9 @@ export async function assess(
       if (failure) return unfinished(failure);
     }
     const finish = lastStep?.toolCalls[0];
-    if (lastStep?.finishReason !== 'tool-calls' || lastStep.toolCalls.length !== 1 || lastStep.text.trim()
+    const singlePartStop = lastStep?.finishReason === 'stop' && lastStep.content.length === 1;
+    if (!lastStep || (!singlePartStop && lastStep.finishReason !== 'tool-calls')
+      || lastStep.toolCalls.length !== 1 || lastStep.text.trim()
       || !finish || finish.dynamic || finish.toolName !== 'finishReply') {
       return unfinished('invalid-final-reply');
     }

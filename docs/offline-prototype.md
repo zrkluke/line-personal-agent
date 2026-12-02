@@ -42,4 +42,4 @@ npm run demo:clarification
 下一階段使用同一批合成案例驗證免費宿主與真實模型，通過後才連接私人 LINE 及 Google 測試帳號。實作邊界見 [Agent 設計](agent-design.md)，平台限制見 [技術評估](technology-platform-evaluation.md)。
 
 
-2026-12-02 最新進度：已補上未完成結果的固定失敗分類，通過型別檢查、145 項離線測試及兩個示範。新增診斷前四個真模型合成案例曾全過；最後整組為一案通過、一案失敗、兩案跳過，同名案記為 invalid-final-reply。最後另測來源回答通過。間歇性問題仍待定位，詳見 [來源回答失敗診斷](source-answer-diagnostics.md)。 `npm run demo:clarification` 仍使用固定合成步驟展示補問接續，不是互動選單。
+2026-12-02 最新進度：已修正合法補問因停止標記而被拒絕的問題。型別檢查、161 項離線測試、兩個示範及最後四個真模型合成案例全部通過；真模型重驗也實際走過新增的 stop 終答路徑。來源權限、版本、人工批准與呼叫上限維持。詳見 [終答停止標記修正](terminal-stop-verification.md)。有限合成驗證不代表所有自然語言或外部串接已完成。 `npm run demo:clarification` 仍使用固定合成步驟展示補問接續，不是互動選單。
