@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { assess } from '../src/agent.js';
 import { CaseService } from '../src/case-service.js';
 import { Rejected, type Archive } from '../src/domain.js';
-import { check, read, script, seed, textStep } from './synthetic.js';
+import { check, read, script, seed } from './synthetic.js';
 
 const folder = mkdtempSync(join(tmpdir(), 'clarification-demo-'));
 const file = join(folder, 'case.sqlite');
@@ -20,7 +20,7 @@ try {
   let service = new CaseService(db);
   seed(db);
   const turn = { actorId: 'lawyer-a', eventId: 'original-request', prompt: '請把 source-a 歸檔到 case-b。' };
-  const first = await assess(service, turn, script(read(), check('case-b'), textStep('{"kind":"ask"}')));
+  const first = await assess(service, turn, script(read(), check('case-b')));
   assert.equal(first.kind, 'ask');
   process.stdout.write(`本機示範使用合成資料，由呼叫端模擬已驗證的使用者。\n${first.question}\n`);
 

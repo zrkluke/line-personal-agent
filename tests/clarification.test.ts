@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import test, { type TestContext } from 'node:test';
 import { MockLanguageModelV4 } from 'ai/test';
-import { check, read, script, suggest, textStep } from '../examples/synthetic.js';
+import { askStep, check, find, finishReply, read, script, suggest, textStep } from '../examples/synthetic.js';
 import { assess } from '../src/agent.js';
 import type { CaseService } from '../src/case-service.js';
 import { caseId, Rejected, request, sourceId, type Archive } from '../src/domain.js';
@@ -12,10 +12,9 @@ const selection = {
   intent: 'propose-archive', actorId: turn.actorId, eventId: 'human-choice', requestEventId: turn.eventId,
   revision: 1, caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1,
 } as const;
-const askStep = () => textStep('{"kind":"ask"}');
 
 async function conflict(service: CaseService) {
-  const result = await assess(service, turn, script(read(), check('case-b'), askStep()));
+  const result = await assess(service, turn, script(read(), check('case-b')));
   assert.equal(result.kind, 'ask');
   assert.match(result.question, /source-a.*case-a.*case-b/);
   return result;
@@ -193,6 +192,75 @@ test('已在模型中核對的提案，另一連線保存補問後也不能繞�
   const result = await running;
   assert.deepEqual(result, { ...ask, trace: ['readSource', 'checkArchiveTarget', 'proposeArchive'] });
   assert.equal(first.db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
+});
+
+function textAfterFind(beforeReply: () => Promise<void>) {
+  const steps = [find()];
+  return new MockLanguageModelV4({ doGenerate: async () => {
+    const next = steps.shift();
+    if (next) return next;
+    await beforeReply();
+    return textStep('{"kind":"ask"}');
+  } });
+}
+
+test('模型回純文字前，另一連線保存的補問仍會取回', async t => {
+  const first = setup(t);
+  const second = first.connect();
+  const model = textAfterFind(async () => { await conflict(second.service); });
+  const result = await assess(first.service, turn, model);
+  const saved = second.service.begin(request.parse(turn));
+  assert.equal(saved?.kind, 'ask');
+  assert.deepEqual(result, { ...saved, trace: ['findCases'] });
+  assert.equal(model.doGenerateCalls.length, 2);
+});
+
+for (const revoke of [false, true]) {
+  test('模型回純文字時，另一連線保存的提案' + (revoke ? '仍須重驗權限' : '仍會取回'), async t => {
+    const first = setup(t);
+    const second = first.connect();
+    const model = textAfterFind(async () => {
+      await propose(second.service);
+      if (revoke) second.db.exec("DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'");
+    });
+    const result = await assess(first.service, turn, model);
+    if (revoke) {
+      assert.deepEqual(result, { kind: 'unfinished', reason: '來源無法使用', trace: ['findCases'] });
+    } else {
+      const saved = second.service.begin(request.parse(turn));
+      assert.equal(saved?.kind, 'pending');
+      assert.deepEqual(result, { ...saved, trace: ['findCases'] });
+    }
+    assert.equal(model.doGenerateCalls.length, 2);
+  });
+}
+
+test('沒有已存結果時，模型回純文字仍拒絕補問', async t => {
+  const { service, db } = setup(t);
+  const model = script(find(), textStep('{"kind":"ask"}'), textStep('{"kind":"ask"}'), askStep());
+  assert.deepEqual(await assess(service, turn, model), {
+    kind: 'unfinished', reason: '無法完成這次查證', trace: ['findCases'],
+  });
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 0);
+  assert.equal(model.doGenerateCalls.length, 3);
+});
+
+test('收尾工具回答前取回另一連線已保存的補問', async t => {
+  const first = setup(t);
+  const second = first.connect();
+  const steps = [read(), textStep('來源包含收據。')];
+  const model = new MockLanguageModelV4({ doGenerate: async () => {
+    const next = steps.shift();
+    if (next) return next;
+    await conflict(second.service);
+    return finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 });
+  } });
+  const result = await assess(first.service, turn, model);
+  const saved = second.service.begin(request.parse(turn));
+  assert.equal(saved?.kind, 'ask');
+  assert.deepEqual(result, { ...saved, trace: ['readSource', 'finishReply'] });
+  assert.equal(model.doGenerateCalls.length, 3);
+  assert.equal(first.db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 1);
 });
 
 test('提案先提交後，遲到的補問會取回原提案', async t => {

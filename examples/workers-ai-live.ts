@@ -18,7 +18,7 @@ type Scenario = typeof scenarios[number];
 type Run = ReturnType<typeof createWorkersAiRun>;
 type Assessment = Awaited<ReturnType<typeof assess>>;
 const counts = z.object({ proposals: z.number().int(), operations: z.number().int() });
-const toolNames = new Set(['findCases', 'readSource', 'checkArchiveTarget', 'proposeArchive']);
+const toolNames = new Set(['findCases', 'readSource', 'checkArchiveTarget', 'proposeArchive', 'finishReply']);
 
 type Observation =
   | { tool: 'findCases'; query: string; caseIds: CaseId[] }

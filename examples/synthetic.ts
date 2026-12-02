@@ -38,5 +38,7 @@ export const find = () => step(call('findCases', { query: '範例客戶甲' }));
 export const read = () => step(call('readSource', { sourceId: 'source-a' }));
 export const check = (targetCaseId = 'case-a') => step(call('checkArchiveTarget', { sourceId: 'source-a', targetCaseId }));
 export const suggest = () => step(call('proposeArchive', archiveArgs));
+export const finishReply = (reply: unknown) => step(call('finishReply', { reply }));
+export const askStep = () => finishReply({ kind: 'ask' });
 export const textStep = (text: string) => step({ type: 'text', text });
 export const script = (...steps: LanguageModelV4GenerateResult[]) => new MockLanguageModelV4({ doGenerate: steps });
