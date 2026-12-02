@@ -217,6 +217,9 @@ for (const [description, content] of Object.entries({
 const proposalReply = toolReply('proposeArchive', archiveArgs);
 const clarificationReply = finishReply({ kind: 'ask' });
 const proposalCalls = proposalReply.message.tool_calls;
+const stopClarificationReply = {
+  ...clarificationReply, finish_reason: 'stop', message: { ...clarificationReply.message, content: '' },
+};
 const clarificationCalls = clarificationReply.message.tool_calls;
 const withSharedId = (calls: typeof proposalCalls) => calls.map(call => ({ ...call, id: 'shared-id' }));
 for (const [description, toolCalls] of Object.entries({
@@ -258,6 +261,27 @@ test('歸檔核對成功後可選擇補問，無須提出建議', async t => {
   assert.equal(run.diagnostics().attempts, 3);
 });
 
+for (const [path, draft] of [
+  ['自動查證', []],
+  ['指定收尾工具', [{ message: { role: 'assistant', content: '請問要歸檔到哪一案？' }, finish_reason: 'stop' }]],
+] as const) {
+  test(`${path}回傳 stop 與唯一合法終答時保存同名案件補問`, async t => {
+    const { service, db } = setup(t);
+    const input = { ...turn, prompt: '請將 source-a 歸檔到範例客戶甲。' };
+    const choices = [toolReply('findCases', { query: '範例客戶甲' }), ...draft, stopClarificationReply];
+    const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
+    const result = await assess(service, input, run.model);
+    assert.equal(result.kind, 'ask', JSON.stringify(result));
+    const { trace, ...ask } = result;
+    assert.deepEqual(await assess(service, input, run.model), { ...ask, trace: [] });
+    assert.deepEqual(trace, ['findCases', 'finishReply']);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
+    assert.equal(run.diagnostics().attempts, 2 + draft.length);
+  });
+}
+
 for (const [description, reply] of Object.entries({
   '重複終答': { ...clarificationReply, message: { ...clarificationReply.message, tool_calls: [
     ...clarificationReply.message.tool_calls,
@@ -267,8 +291,17 @@ for (const [description, reply] of Object.entries({
     ...clarificationReply.message.tool_calls, ...toolReply('readSource', { sourceId: 'source-a' }).message.tool_calls,
   ] } },
   '額外欄位': finishReply({ kind: 'ask', sourceId: 'source-a' }),
-  '錯誤結束原因': { ...clarificationReply, finish_reason: 'stop' },
   '達輸出上限': { ...clarificationReply, finish_reason: 'length' },
+  '內容過濾': { ...clarificationReply, finish_reason: 'content_filter' },
+  '其他結束原因': { ...clarificationReply, finish_reason: 'error' },
+  'stop 混送工具': { ...stopClarificationReply, message: { ...stopClarificationReply.message, tool_calls: [
+    ...clarificationCalls, ...proposalCalls,
+  ] } },
+  'stop 夾帶額外引數': { ...finishReply({ kind: 'ask', sourceId: 'source-a' }), finish_reason: 'stop' },
+  'stop 夾帶文字': { ...stopClarificationReply, message: { ...stopClarificationReply.message, content: '多餘文字' } },
+  'stop 夾帶空白': { ...stopClarificationReply, message: { ...stopClarificationReply.message, content: '   ' } },
+  'stop 夾帶推理': { ...stopClarificationReply, message: { ...stopClarificationReply.message, reasoning: '推理' } },
+  'stop 夾帶拒答': { ...stopClarificationReply, message: { ...stopClarificationReply.message, refusal: '拒答' } },
   '空白內容': { message: { role: 'assistant', content: '   ' }, finish_reason: 'stop' },
   '夾帶文字': { ...clarificationReply, message: { ...clarificationReply.message, content: '多餘文字' } },
 })) {
@@ -300,19 +333,20 @@ test('以終止工具回答前會重驗本回合已讀的來源版本', async t 
   assert.equal(calls, 2);
 });
 
-for (const [description, mutation, outcome] of [
-  ['原版本仍可讀', '', 'answer'],
-  ['來源版本更新', "UPDATE sources SET version=2 WHERE sourceId='source-a'", '回答的來源版本已變更'],
-  ['來源權限撤銷', "DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'", '來源無法使用'],
+for (const [description, mutation, outcome, failureCode] of [
+  ['原版本仍可讀', '', 'answer', undefined],
+  ['來源版本更新', "UPDATE sources SET version=2 WHERE sourceId='source-a'", '回答的來源版本已變更', 'answer-source-changed'],
+  ['來源權限撤銷', "DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'", '來源無法使用', 'rejected'],
 ] as const) {
-  test('以指定收尾工具回答時只使用本回合已讀且仍有權限的版本：' + description, async t => {
+  test('以 stop 終答回答時只使用本回合已讀且仍有權限的版本：' + description, async t => {
     const { service, db } = setup(t);
     let calls = 0;
     const run = createWorkersAiRun(config, async () => {
       if (++calls === 1) return Response.json({ choices: [toolReply('readSource', { sourceId: 'source-a' })] });
       if (calls === 2) return Response.json({ choices: [finalReply({ kind: 'ask' })] });
       if (mutation) db.exec(mutation);
-      return Response.json({ choices: [finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 })] });
+      const reply = finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 });
+      return Response.json({ choices: [{ ...reply, finish_reason: 'stop' }] });
     });
     const result = await assess(service, turn, run.model);
     if (outcome === 'answer') {
@@ -320,6 +354,7 @@ for (const [description, mutation, outcome] of [
       assert.equal(result.source.version, 1);
     } else {
       assert.equal(result.kind, 'unfinished');
+      assert.equal(result.failureCode, failureCode);
       assert.equal(result.reason, outcome);
     }
     assert.deepEqual(result.trace, ['readSource', 'finishReply']);
