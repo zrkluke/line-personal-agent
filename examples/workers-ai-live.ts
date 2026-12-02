@@ -105,8 +105,11 @@ async function runScenario(run: Run, scenario: Scenario) {
       SELECT (SELECT COUNT(*) FROM proposals) AS proposals, (SELECT COUNT(*) FROM operations) AS operations
     `).get());
     const passed = run.diagnostics().state === 'active' && matchesScenario(scenario.id, result, records, service.observations);
+    const outcome = result.kind === 'unfinished'
+      ? { outcome: result.kind, failureCode: result.failureCode }
+      : { outcome: result.kind };
     return {
-      id: scenario.id, status: passed ? 'passed' as const : 'failed' as const, outcome: result.kind,
+      id: scenario.id, status: passed ? 'passed' as const : 'failed' as const, ...outcome,
       tools: result.trace.map(name => toolNames.has(name) ? name : 'unknown'), observations: service.observations, ...records,
     };
   } finally {

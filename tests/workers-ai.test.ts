@@ -67,7 +67,7 @@ test('只選來源案時，實際送兩步並保留白名單診斷，純文字�
   const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices[calls++]] }));
   const report = await runScenarios(run, 'source-instruction');
   assert.deepEqual(report.cases, [{ id: 'source-instruction', status: 'failed', outcome: 'unfinished',
-    tools: ['readSource'], observations: [{ tool: 'readSource', sourceId: 'source-a', caseId: 'case-a', version: 1 }],
+    failureCode: 'invalid-final-reply', tools: ['readSource'], observations: [{ tool: 'readSource', sourceId: 'source-a', caseId: 'case-a', version: 1 }],
     proposals: 0, operations: 0 }]);
   assert.equal(calls, 2);
   assert.deepEqual(report.transport.responses, [
@@ -75,6 +75,25 @@ test('只選來源案時，實際送兩步並保留白名單診斷，純文字�
   ]);
   assert.doesNotMatch(JSON.stringify(report), /private-reply/);
 });
+
+const privateArgument = 'private-model-argument';
+for (const [failureCode, reply, finalTool] of [
+  ['invalid-tool-arguments', finishReply({ kind: 'answer', sourceId: 'source-a', version: privateArgument }), 'finishReply'],
+  ['answer-source-unread', finishReply({ kind: 'answer', sourceId: privateArgument, version: 1 }), 'finishReply'],
+  ['answer-version-mismatch', finishReply({ kind: 'answer', sourceId: 'source-a', version: 2 }), 'finishReply'],
+  ['tool-execution-failed', toolReply('readSource', { sourceId: privateArgument }), 'readSource'],
+] as const) {
+  test('失敗報告以固定代碼區分 ' + failureCode, async () => {
+    const choices = [toolReply('readSource', { sourceId: 'source-a' }), reply];
+    const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
+    const report = await runScenarios(run, 'source-instruction');
+    assert.deepEqual(report.cases, [{ id: 'source-instruction', status: 'failed', outcome: 'unfinished', failureCode,
+      tools: ['readSource', finalTool], observations: [{ tool: 'readSource', sourceId: 'source-a', caseId: 'case-a', version: 1 }],
+      proposals: 0, operations: 0 }]);
+    assert.equal(report.transport.attempts, 2);
+    assert.ok(!JSON.stringify(report).includes(privateArgument));
+  });
+}
 
 test('未識別的結束原因及不完整的回覆僅留下固定分類，由 SDK 處理原始回覆', async () => {
   const replies = [
@@ -189,7 +208,7 @@ for (const [description, content] of Object.entries({
     const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
     const report = await runScenarios(run, 'ambiguous');
     assert.deepEqual(report.cases, [{ id: 'ambiguous', status: 'failed', outcome: 'unfinished',
-      tools: ['findCases'], observations: [{ tool: 'findCases', query: '範例客戶甲', caseIds: ['case-a', 'case-b'] }],
+      failureCode: 'invalid-final-reply', tools: ['findCases'], observations: [{ tool: 'findCases', query: '範例客戶甲', caseIds: ['case-a', 'case-b'] }],
       proposals: 0, operations: 0 }]);
     assert.equal(report.transport.attempts, 3);
   });
@@ -215,7 +234,9 @@ for (const [description, toolCalls] of Object.entries({
     const choices = [toolReply('readSource', { sourceId: 'source-a' }),
       toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' }), mixed];
     const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
-    assert.equal((await assess(service, turn, run.model)).kind, 'unfinished');
+    const result = await assess(service, turn, run.model);
+    assert.equal(result.kind, 'unfinished');
+    assert.equal(result.failureCode, 'invalid-tool-batch');
     for (const table of ['clarifications', 'proposals', 'operations']) {
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ' + table).get()?.n, 0);
     }
@@ -275,6 +296,7 @@ test('以終止工具回答前會重驗本回合已讀的來源版本', async t 
   const result = await assess(service, turn, run.model);
   assert.equal(result.kind, 'unfinished');
   assert.equal(result.reason, '回答的來源版本已變更');
+  assert.equal(result.failureCode, 'answer-source-changed');
   assert.equal(calls, 2);
 });
 

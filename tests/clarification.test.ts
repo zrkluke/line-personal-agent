@@ -225,7 +225,7 @@ for (const revoke of [false, true]) {
     });
     const result = await assess(first.service, turn, model);
     if (revoke) {
-      assert.deepEqual(result, { kind: 'unfinished', reason: '來源無法使用', trace: ['findCases'] });
+      assert.deepEqual(result, { kind: 'unfinished', failureCode: 'rejected', reason: '來源無法使用', trace: ['findCases'] });
     } else {
       const saved = second.service.begin(request.parse(turn));
       assert.equal(saved?.kind, 'pending');
@@ -239,7 +239,7 @@ test('沒有已存結果時，模型回純文字仍拒絕補問', async t => {
   const { service, db } = setup(t);
   const model = script(find(), textStep('{"kind":"ask"}'), textStep('{"kind":"ask"}'), askStep());
   assert.deepEqual(await assess(service, turn, model), {
-    kind: 'unfinished', reason: '無法完成這次查證', trace: ['findCases'],
+    kind: 'unfinished', failureCode: 'invalid-final-reply', reason: '無法完成這次查證', trace: ['findCases'],
   });
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 0);
   assert.equal(model.doGenerateCalls.length, 3);

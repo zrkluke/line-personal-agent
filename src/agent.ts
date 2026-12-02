@@ -1,5 +1,5 @@
 import {
-  generateText, isStepCount, tool, ToolChoiceViolationError, type LanguageModel,
+  generateText, InvalidToolInputError, isStepCount, tool, ToolChoiceViolationError, type LanguageModel,
   type OnLanguageModelCallEndCallback, type StepResult, type ToolSet,
 } from 'ai';
 import { z } from 'zod';
@@ -19,8 +19,25 @@ const finishReply = {
 };
 const maxSteps = 5;
 
-function hasToolFailure(step: StepResult<ToolSet>) {
-  return step.content.some(part => part.type === 'tool-error') || step.toolCalls.some(call => call.invalid);
+type FailureCode =
+  | 'invalid-tool-batch'
+  | 'invalid-tool-arguments'
+  | 'invalid-tool-call'
+  | 'tool-execution-failed'
+  | 'invalid-final-reply'
+  | 'answer-source-unread'
+  | 'answer-version-mismatch'
+  | 'answer-source-changed'
+  | 'rejected'
+  | 'assessment-error';
+
+function toolFailure(step: StepResult<ToolSet>): FailureCode | undefined {
+  for (const call of step.toolCalls) {
+    if (call.invalid) {
+      return InvalidToolInputError.isInstance(call.error) ? 'invalid-tool-arguments' : 'invalid-tool-call';
+    }
+  }
+  if (step.content.some(part => part.type === 'tool-error')) return 'tool-execution-failed';
 }
 
 type Assessment =
@@ -28,7 +45,7 @@ type Assessment =
   | { kind: 'recorded'; operation: Operation }
   | Ask
   | { kind: 'answer'; source: Source }
-  | { kind: 'unfinished'; reason: string };
+  | { kind: 'unfinished'; failureCode: FailureCode; reason: string };
 
 type ArchiveState =
   | { kind: 'unchecked' }
@@ -57,7 +74,8 @@ export async function assess(
   const onStepFinish = (step: StepResult<ToolSet>) => {
     trace.push(...step.toolCalls.map(call => call.toolName));
   };
-  const unfinished = () => ({ kind: 'unfinished' as const, reason: '工具呼叫未完成或已達回合上限', trace });
+  const unfinished = (failureCode: FailureCode, reason = '工具呼叫未完成或已達回合上限') =>
+    ({ kind: 'unfinished' as const, failureCode, reason, trace });
   try {
     if (typeof model !== 'object' || model === null) throw new Rejected('需要明確提供模型物件');
     const turn = request.parse(input);
@@ -75,7 +93,7 @@ export async function assess(
     const result = await generateText({
       ...modelOptions, system, toolChoice: 'auto',
       prompt: turn.prompt,
-      stopWhen: [isStepCount(maxSteps), ({ steps }) => invalidToolBatch || steps.some(hasToolFailure)
+      stopWhen: [isStepCount(maxSteps), ({ steps }) => invalidToolBatch || steps.some(toolFailure)
         || (turnState.archive.kind !== 'unchecked' && turnState.archive.kind !== 'ready')],
       prepareStep: step => {
         stepNumber = step.stepNumber;
@@ -151,7 +169,11 @@ export async function assess(
     const saved = service.begin(turn);
     if (saved) return { ...saved, trace };
     if ('error' in result) throw result.error;
-    if (invalidToolBatch || result.steps.some(hasToolFailure)) return unfinished();
+    if (invalidToolBatch) return unfinished('invalid-tool-batch');
+    for (const step of result.steps) {
+      const failure = toolFailure(step);
+      if (failure) return unfinished(failure);
+    }
     const archive = turnState.archive;
     if (archive.kind === 'case-mismatch' || archive.kind === 'changed-selection') {
       abortSignal.throwIfAborted();
@@ -175,20 +197,28 @@ export async function assess(
       if ('error' in formatted) throw formatted.error;
       abortSignal.throwIfAborted();
       lastStep = formatted.steps.at(-1);
+      if (invalidToolBatch) return unfinished('invalid-tool-batch');
+      const failure = lastStep && toolFailure(lastStep);
+      if (failure) return unfinished(failure);
     }
     const finish = lastStep?.toolCalls[0];
-    if (invalidToolBatch || lastStep?.finishReason !== 'tool-calls' || lastStep.toolCalls.length !== 1 || lastStep.text.trim()
-      || !finish || finish.dynamic || finish.toolName !== 'finishReply' || hasToolFailure(lastStep)) {
-      return unfinished();
+    if (lastStep?.finishReason !== 'tool-calls' || lastStep.toolCalls.length !== 1 || lastStep.text.trim()
+      || !finish || finish.dynamic || finish.toolName !== 'finishReply') {
+      return unfinished('invalid-final-reply');
     }
     const { reply } = finish.input;
     if (reply.kind === 'ask') return { ...service.saveAsk(turn, { kind: 'missing-context' }), trace };
     const seen = reads.get(reply.sourceId);
-    if (!seen || seen.version !== reply.version) throw new Rejected('回答缺少本回合讀取的來源');
+    if (!seen) return unfinished('answer-source-unread', '回答缺少本回合讀取的來源');
+    if (seen.version !== reply.version) return unfinished('answer-version-mismatch', '回答缺少本回合讀取的來源');
     const current = service.readSource(turn, seen.sourceId);
-    if (current.version !== seen.version) throw new Rejected('回答的來源版本已變更');
+    if (current.version !== seen.version) return unfinished('answer-source-changed', '回答的來源版本已變更');
     return { kind: 'answer', source: current, trace };
   } catch (error) {
-    return { kind: 'unfinished', reason: error instanceof Rejected ? error.message : '無法完成這次查證', trace };
+    if (error instanceof Rejected) return unfinished('rejected', error.message);
+    const failure = ToolChoiceViolationError.isInstance(error)
+      ? (invalidToolBatch ? 'invalid-tool-batch' : 'invalid-final-reply')
+      : 'assessment-error';
+    return unfinished(failure, '無法完成這次查證');
   }
 }
