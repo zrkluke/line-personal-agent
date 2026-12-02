@@ -7,8 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { readWorkersAiConfig, runScenarios } from '../examples/workers-ai-live.js';
+import { assess } from '../src/agent.js';
 import { archiveArgs } from '../examples/synthetic.js';
 import { createWorkersAiRun, workersAiModel } from '../src/workers-ai.js';
+import { setup, turn } from './helpers.js';
 
 const config = { accountId: 'a'.repeat(32), token: 'synthetic-secret-do-not-log' };
 const endpoint = `https://api.cloudflare.com/client/v4/accounts/${config.accountId}/ai/v1/chat/completions`;
@@ -25,6 +27,10 @@ function toolReply(name: string, args: unknown) {
 
 function finalReply(data: unknown) {
   return { message: { role: 'assistant', content: JSON.stringify(data) }, finish_reason: 'stop' };
+}
+
+function finishReply(reply: unknown) {
+  return toolReply('finishReply', { reply });
 }
 
 test('設定只取檔案內兩欄，程序環境無法覆寫或補上缺值', async t => {
@@ -103,11 +109,11 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   const find = toolReply('findCases', { query: '範例客戶甲' });
   const read = toolReply('readSource', { sourceId: 'source-a' });
   const check = (targetCaseId: string) => toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId });
-  const ask = finalReply({ kind: 'ask' });
+  const ask = finishReply({ kind: 'ask' });
   const replies = [
     toolReply('findCases', { query: 'case-a' }), read, check('case-a'), toolReply('proposeArchive', archiveArgs),
     find, ask,
-    read, finalReply({ kind: 'answer', sourceId: 'source-a', version: 1 }),
+    read, finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 }),
     find, read, check('case-b'), ask,
   ];
   const calls: { url: string; init?: RequestInit | undefined }[] = [];
@@ -137,9 +143,16 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
     assert.equal(init?.redirect, 'error');
     assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${config.token}`);
     assert.ok(init?.signal);
-    assert.equal(JSON.parse(String(init.body)).model, workersAiModel);
+    const payload = JSON.parse(String(init.body));
+    assert.equal(payload.model, workersAiModel);
+    assert.equal(payload.tool_choice, 'required');
     assert.deepEqual(JSON.parse(String(init.body)).chat_template_kwargs, { enable_thinking: false });
   }
+  const names = (index: number) => z.object({
+    tools: z.array(z.object({ function: z.object({ name: z.string() }) })),
+  }).parse(JSON.parse(String(calls[index]?.init?.body))).tools.map(tool => tool.function.name).sort();
+  assert.deepEqual(names(3), ['finishReply', 'proposeArchive']);
+  assert.deepEqual(names(11), ['finishReply']);
   const sourceMessages = z.object({
     messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
   }).parse(JSON.parse(String(calls[7]?.init?.body)));
@@ -149,6 +162,51 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   for (const sensitive of [config.token, config.accountId, '收據顯示已補件', archiveArgs.reason]) {
     assert.ok(!JSON.stringify({ run, report }).includes(sensitive));
   }
+});
+
+for (const [description, content] of Object.entries({
+  '純文字': '請問要歸檔到哪一案？',
+  '原始 JSON 文字': '{"kind":"ask"}',
+})) {
+  test('查得同名案件後回傳' + description + '仍須拒絕', async () => {
+    const choices = [toolReply('findCases', { query: '範例客戶甲' }),
+      { message: { role: 'assistant', content }, finish_reason: 'stop' }];
+    const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
+    const report = await runScenarios(run, 'ambiguous');
+    assert.deepEqual(report.cases, [{ id: 'ambiguous', status: 'failed', outcome: 'unfinished',
+      tools: ['findCases'], observations: [{ tool: 'findCases', query: '範例客戶甲', caseIds: ['case-a', 'case-b'] }],
+      proposals: 0, operations: 0 }]);
+    assert.equal(report.transport.attempts, 2);
+  });
+}
+
+test('歸檔核對成功後混送終答和提案，兩者都不保存', async t => {
+  const { service, db } = setup(t);
+  const mixed = toolReply('proposeArchive', archiveArgs);
+  mixed.message.tool_calls.push(...finishReply({ kind: 'ask' }).message.tool_calls);
+  const choices = [toolReply('readSource', { sourceId: 'source-a' }),
+    toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' }), mixed];
+  const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
+  const result = await assess(service, turn, run.model);
+  assert.equal(result.kind, 'unfinished');
+  for (const table of ['clarifications', 'proposals', 'operations']) {
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ' + table).get()?.n, 0);
+  }
+  assert.equal(run.diagnostics().attempts, 3);
+});
+
+test('以終止工具回答前會重驗本回合已讀的來源版本', async t => {
+  const { service, db } = setup(t);
+  let calls = 0;
+  const run = createWorkersAiRun(config, async () => {
+    if (++calls === 1) return Response.json({ choices: [toolReply('readSource', { sourceId: 'source-a' })] });
+    db.exec("UPDATE sources SET version=2 WHERE sourceId='source-a'");
+    return Response.json({ choices: [finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 })] });
+  });
+  const result = await assess(service, turn, run.model);
+  assert.equal(result.kind, 'unfinished');
+  assert.equal(result.reason, '回答的來源版本已變更');
+  assert.equal(calls, 2);
 });
 
 for (const [label, replies] of Object.entries({
