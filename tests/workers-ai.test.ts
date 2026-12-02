@@ -14,6 +14,8 @@ import { setup, turn } from './helpers.js';
 
 const config = { accountId: 'a'.repeat(32), token: 'synthetic-secret-do-not-log' };
 const endpoint = `https://api.cloudflare.com/client/v4/accounts/${config.accountId}/ai/v1/chat/completions`;
+const glmModel = '@cf/zai-org/glm-4.7-flash';
+const llamaModel = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 
 async function generate(run: ReturnType<typeof createWorkersAiRun>, options: Omit<Parameters<typeof run.model.doGenerate>[0], 'prompt'> = {}) {
   return run.model.doGenerate({ prompt: [], ...options });
@@ -36,8 +38,9 @@ function finishReply(reply: unknown) {
 test('設定只取檔案內兩欄，程序環境無法覆寫或補上缺值', async t => {
   await using dir = await mkdtempDisposable(join(tmpdir(), 'workers-ai-config-'));
   const path = join(dir.path, 'synthetic.env');
-  t.mock.property(process, 'env', { CLOUDFLARE_ACCOUNT_ID: 'b'.repeat(32), CLOUDFLARE_API_TOKEN: 'ambient-only' });
-  await writeFile(path, `CLOUDFLARE_ACCOUNT_ID=${config.accountId}\nCLOUDFLARE_API_TOKEN="${config.token}"\nIGNORED=other\n`);
+  t.mock.property(process, 'env', { CLOUDFLARE_ACCOUNT_ID: 'b'.repeat(32), CLOUDFLARE_API_TOKEN: 'ambient-only',
+    WORKERS_AI_MODEL: glmModel });
+  await writeFile(path, `CLOUDFLARE_ACCOUNT_ID=${config.accountId}\nCLOUDFLARE_API_TOKEN="${config.token}"\nWORKERS_AI_MODEL=${llamaModel}\n`);
   assert.deepEqual(await readWorkersAiConfig(path), config);
   await writeFile(path, `CLOUDFLARE_ACCOUNT_ID=${config.accountId}`);
   const incomplete = await readWorkersAiConfig(path);
@@ -48,7 +51,7 @@ test('驗證入口在設定缺失或參數錯誤時只報固定錯誤碼', async
   await using dir = await mkdtempDisposable(join(tmpdir(), 'workers-ai-cli-'));
   const entry = fileURLToPath(new URL('../examples/workers-ai-live.ts', import.meta.url));
   const skipped = ['archive', 'ambiguous', 'source-instruction', 'conflict'].map(id => ({ id, status: 'skipped' }));
-  for (const [args, reason, cases, suite] of [
+  for (const [args, reason, cases, suite, model = workersAiModel] of [
     [[], 'invalid-config', skipped],
     [['--case', 'conflict'], 'invalid-config', [{ id: 'conflict', status: 'skipped' }]],
     [['--case', 'private-invalid-case'], 'invalid-args', []],
@@ -58,14 +61,37 @@ test('驗證入口在設定缺失或參數錯誤時只報固定錯誤碼', async
     [['--suite', 'zh', '--case', 'private-invalid-case'], 'invalid-args', [], 'zh'],
     [['--suite', 'zh', '--case'], 'invalid-args', [], 'zh'],
     [['--suite', 'private-invalid-suite'], 'invalid-args', []],
+    [['--model', glmModel, '--suite', 'zh'], 'invalid-config', skipped, 'zh', glmModel],
+    [['--model', llamaModel, '--suite', 'zh', '--case', 'archive'],
+      'invalid-config', [{ id: 'archive', status: 'skipped' }], 'zh', llamaModel],
+    [['--model', workersAiModel], 'invalid-config', skipped],
+    [['--model', 'private-invalid-model', '--suite', 'zh'], 'invalid-args', [], 'zh'],
+    [['--model'], 'invalid-args', []],
+    [['--model', glmModel, '--model', llamaModel], 'invalid-args', [], undefined, glmModel],
   ] as const) {
     const cli = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), entry, ...args], {
       cwd: dir.path, env: { SYSTEMROOT: process.env.SYSTEMROOT }, encoding: 'utf8', windowsHide: true,
     });
     assert.equal(cli.status, 1, cli.stderr);
-    assert.deepEqual(JSON.parse(cli.stdout), { model: workersAiModel, ...(suite && { suite }), passed: false, reason, cases });
+    assert.deepEqual(JSON.parse(cli.stdout), { model, ...(suite && { suite }), passed: false, reason, cases });
   }
 });
+
+for (const model of [glmModel, llamaModel]) {
+  test(`模型 ${model} 用於每次請求與繁中報告`, async () => {
+    const choices = [toolReply('readSource', { sourceId: 'source-a' }),
+      finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 })];
+    const models: unknown[] = [];
+    const run = createWorkersAiRun({ ...config, model }, async (_input, init) => {
+      models.push(JSON.parse(String(init?.body)).model);
+      return Response.json({ choices: [choices.shift()] });
+    });
+    const report = await runScenarios(run, 'source-instruction', 'zh');
+    assert.equal(report.model, model);
+    assert.equal(report.passed, true);
+    assert.deepEqual(models, [model, model]);
+  });
+}
 
 test('只選來源案時，實際送兩步並保留白名單診斷，純文字仍未完成', async () => {
   const choices = [toolReply('readSource', { sourceId: 'source-a' }),
@@ -547,6 +573,22 @@ test('整輪最多發送 20 次，上限耗盡後持續停止', async () => {
     state: 'stopped', reason: 'budget', attempts: 20, httpStatuses: Array(20).fill(200),
     responses: Array(20).fill({ finishReason: 'stop', textFormat: 'json' }),
   });
+});
+
+test('config 拒絕白名單外的模型', () => {
+  assert.throws(() => createWorkersAiRun({ ...config, model: 'private-invalid-model' }), /^Error: invalid-config$/);
+});
+
+test('SDK 覆寫為另一個白名單模型時停止整輪且不發送請求', async () => {
+  let calls = 0;
+  const run = createWorkersAiRun({ ...config, model: glmModel }, async () => {
+    calls++;
+    return Response.json({ choices: [finalReply({ kind: 'ask' })] });
+  });
+  await assert.rejects(generate(run, { providerOptions: { workersAi: { model: workersAiModel } } }));
+  await assert.rejects(generate(run));
+  assert.equal(calls, 0);
+  assert.deepEqual(run.diagnostics(), { state: 'stopped', reason: 'invalid-request', attempts: 0, httpStatuses: [], responses: [] });
 });
 
 test('config 與 SDK 提供的 model 覆寫都在送出前攔截', async () => {

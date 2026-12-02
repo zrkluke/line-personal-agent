@@ -36,6 +36,8 @@ Google 個人帳號與 Workspace 都納入研究、選型與支援規劃。本�
 
 新增繁中口語套件後，真模型仍有過度補問；同名案個別測試通過，唯讀案逾時，衝突案尚未執行，不能宣稱整組通過。詳見 [繁中口語案例驗證](docs/zh-scenarios-verification.md)。
 
+已新增 [免費模型比較入口](docs/free-model-comparison.md)，可明確選擇 Gemma、GLM 或 Llama，並阻擋測試途中切換模型。183 項離線測試與三個示範通過；GLM 與 Llama 的真模型首關均未通過，預設維持 Gemma。此處比較 Workers AI 模型能力，尚未驗收 Cloudflare Workers 部署。
+
 ## pstack 技能
 
 此 repo 的 `.agents/skills/` 已安裝 pstack，採用支援 Codex 的 [pstack 社群移植版](https://github.com/michael-denyer/pstack-claude)，原始專案為 Cursor 收錄的 [pstack](https://github.com/cursor/plugins/tree/main/pstack)。

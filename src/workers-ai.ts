@@ -2,11 +2,16 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
 
 export const workersAiModel = '@cf/google/gemma-4-26b-a4b-it';
+export const workersAiModelSchema = z.enum([
+  workersAiModel,
+  '@cf/zai-org/glm-4.7-flash',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+]);
 const configSchema = z.object({
   accountId: z.string().regex(/^[a-f\d]{32}$/i),
   token: z.string().regex(/^[!-~]+$/),
+  model: workersAiModelSchema.default(workersAiModel),
 });
-const requestBody = z.looseObject({ model: z.literal(workersAiModel) });
 const maxAttempts = 20;
 
 type StopReason = 'invalid-request' | 'budget' | 'http' | 'network' | 'timeout';
@@ -44,7 +49,8 @@ function describeReply(body: ArrayBuffer) {
 export function createWorkersAiRun(config: unknown, transport: typeof fetch = fetch) {
   const parsed = configSchema.safeParse(config);
   if (!parsed.success) throw new Error('invalid-config');
-  const { accountId, token } = parsed.data;
+  const { accountId, token, model } = parsed.data;
+  const requestBody = z.looseObject({ model: z.literal(model) });
   const baseURL = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1`;
   const endpoint = `${baseURL}/chat/completions`;
   let state: Transport = { state: 'active' };
@@ -101,7 +107,7 @@ export function createWorkersAiRun(config: unknown, transport: typeof fetch = fe
 
   const provider = createOpenAICompatible({ name: 'workers-ai', baseURL, fetch: guardedFetch });
   return {
-    model: provider.chatModel(workersAiModel),
+    model: provider.chatModel(model),
     diagnostics: () => ({ ...state, attempts, httpStatuses: [...httpStatuses],
       responses: responses.map(reply => ({ ...reply })) }),
   };

@@ -55,3 +55,5 @@ npm run smoke:workers-ai -- --suite zh --case archive
 ```
 
 本機忽略追蹤的證據：`.audit/zh-overask-before-live.json`、`.audit/zh-overask-after-live.json`、`.audit/zh-overask-query-live.json`、`.audit/zh-anaphora-explicit.json`、`.audit/zh-overask-reference-live.json` 與 `.audit/zh-understanding.json`。僅使用合成資料，未執行 LINE 或 Google 操作。
+
+後續已加入 [免費模型比較入口](free-model-comparison.md)。GLM 首關仍補問，Llama 在查詢後遇到 API 相容性錯誤，兩者均未達替換條件，預設維持 Gemma。

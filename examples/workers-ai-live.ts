@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { assess } from '../src/agent.js';
 import { CaseService } from '../src/case-service.js';
 import { Rejected, type ActorId, type CaseId, type Request, type Source, type SourceId } from '../src/domain.js';
-import { createWorkersAiRun, workersAiModel } from '../src/workers-ai.js';
+import { createWorkersAiRun, workersAiModel, workersAiModelSchema } from '../src/workers-ai.js';
 import { seed } from './synthetic.js';
 
 const scenarios = [
@@ -178,7 +178,7 @@ export async function runScenarios(run: Run, only?: ScenarioId, suite: Suite = '
       passed = false;
     }
   }
-  return { model: workersAiModel, ...(suite === 'zh' && { suite }), passed: passed && cases.length > 0,
+  return { model: run.model.modelId, ...(suite === 'zh' && { suite }), passed: passed && cases.length > 0,
     transport: run.diagnostics(), cases };
 }
 
@@ -188,16 +188,20 @@ export async function readWorkersAiConfig(path: string) {
 }
 
 async function liveReport(args: string[]) {
-  const suite = args[0] === '--suite' && args[1] === 'zh' ? 'zh' : 'default';
-  const caseArgs = suite === 'zh' ? args.slice(2) : args;
+  const hasModel = args[0] === '--model';
+  const model = workersAiModelSchema.safeParse(hasModel ? args[1] : workersAiModel);
+  const scenarioArgs = hasModel ? args.slice(2) : args;
+  const suite = scenarioArgs[0] === '--suite' && scenarioArgs[1] === 'zh' ? 'zh' : 'default';
+  const caseArgs = suite === 'zh' ? scenarioArgs.slice(2) : scenarioArgs;
   const selected = suites[suite].find(scenario => scenario.id === caseArgs[1]);
-  const context = { model: workersAiModel, ...(suite === 'zh' && { suite }) };
-  if (caseArgs.length && (caseArgs.length !== 2 || caseArgs[0] !== '--case' || !selected)) {
+  const context = { model: model.success ? model.data : workersAiModel, ...(suite === 'zh' && { suite }) };
+  if (!model.success || (caseArgs.length && (caseArgs.length !== 2 || caseArgs[0] !== '--case' || !selected))) {
     return { ...context, passed: false, reason: 'invalid-args', cases: [] };
   }
   let run: Run;
   try {
-    run = createWorkersAiRun(await readWorkersAiConfig('.env'));
+    const config = await readWorkersAiConfig('.env');
+    run = createWorkersAiRun({ ...config, model: model.data });
   } catch {
     return { ...context, passed: false, reason: 'invalid-config',
       cases: (selected ? [selected] : suites[suite]).map(({ id }) => ({ id, status: 'skipped' })) };
