@@ -10,6 +10,7 @@
     "check": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "demo": "tsx examples/demo.ts",
+    "demo:clarification": "tsx examples/clarification.ts",
     "smoke:workers-ai": "node --import tsx examples/workers-ai-live.ts"
   },
   "dependencies": {

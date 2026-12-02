@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test from 'node:test';
 import { script } from '../examples/synthetic.js';
 import { assess } from '../src/agent.js';
 import { Rejected, request, type Archive } from '../src/domain.js';
-import { click, propose, setup, turn } from './helpers.js';
+import { click, propose, setup, startWorker, turn } from './helpers.js';
 
 test('同一事件重開後取回不可變提案，批准後重播回操作狀態', async t => {
   const first = setup(t);
@@ -146,17 +145,6 @@ test('第二條連線看見仍在派送的工作者，不搶領也不標記未�
   assert.equal(other.status(op.operationKey).state, 'succeeded');
   assert.equal(calls, 1);
 });
-
-async function startWorker(t: TestContext, job: unknown) {
-  const child = fork(new URL('./worker.ts', import.meta.url), [JSON.stringify(job)], {
-    execArgv: ['--import','tsx'], stdio: ['ignore','ignore','inherit','ipc'],
-  });
-  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
-  const exit = once(child, 'exit');
-  const ready = await Promise.race([once(child, 'message'), exit]);
-  assert.equal(ready[0], 'ready');
-  return { child, exit };
-}
 
 test('兩個獨立行程同時批准，在 SQLite 最多建立一筆操作', { timeout: 15_000 }, async t => {
   const { service, file, db } = setup(t);

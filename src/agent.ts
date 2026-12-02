@@ -2,7 +2,7 @@ import { generateText, isStepCount, tool, type LanguageModel } from 'ai';
 import { z } from 'zod';
 import { CaseService } from './case-service.js';
 import {
-  caseId, Rejected, request, sourceId, version, type CaseId, type Operation, type Proposal, type Source,
+  caseId, Rejected, request, sourceId, version, type Ask, type CaseId, type Operation, type Proposal, type Source,
   type SourceId,
 } from './domain.js';
 
@@ -14,14 +14,14 @@ const finalReply = z.discriminatedUnion('kind', [
 type Assessment =
   | { kind: 'pending'; proposal: Proposal }
   | { kind: 'recorded'; operation: Operation }
-  | { kind: 'ask'; question: string }
+  | Ask
   | { kind: 'answer'; source: Source }
   | { kind: 'unfinished'; reason: string };
 
 type ArchiveState =
   | { kind: 'unchecked' }
   | { kind: 'ready'; observed: Source; targetCaseId: CaseId; checkedAt: number }
-  | Exclude<ReturnType<CaseService['checkArchiveTarget']>, { kind: 'ready' }>
+  | { kind: 'case-mismatch'; observed: Source; mismatch: Extract<ReturnType<CaseService['checkArchiveTarget']>, { kind: 'case-mismatch' }> }
   | { kind: 'changed-selection' }
   | { kind: 'proposed'; proposal: Proposal };
 
@@ -88,13 +88,14 @@ export async function assess(
           inputSchema: z.strictObject({ sourceId, targetCaseId: caseId }),
           execute: ({ sourceId: id, targetCaseId }) => {
             const archive = turnState.archive;
-            if (archive.kind === 'case-mismatch' || archive.kind === 'changed-selection') return archive;
+            if (archive.kind === 'case-mismatch') return archive.mismatch;
+            if (archive.kind === 'changed-selection') return archive;
             if (archive.kind === 'proposed') throw new Rejected('本次已提出歸檔提案');
             const observed = reads.get(id);
             if (!observed) throw new Rejected('必須先讀取來源再核對案件');
             const result = service.checkArchiveTarget(turn, observed, targetCaseId);
             if (result.kind === 'case-mismatch') {
-              turnState.archive = result;
+              turnState.archive = { kind: 'case-mismatch', observed, mismatch: result };
             } else if (archive.kind === 'ready' && (archive.observed !== observed || archive.targetCaseId !== targetCaseId)) {
               return turnState.archive = { kind: 'changed-selection' };
             } else if (archive.kind === 'unchecked') {
@@ -121,10 +122,8 @@ export async function assess(
       onStepFinish: step => { trace.push(...step.toolCalls.map(call => call.toolName)); },
     });
     const archive = turnState.archive;
-    if (archive.kind === 'proposed') {
-      const saved = service.begin(turn);
-      if (saved) return { ...saved, trace };
-    }
+    const saved = service.begin(turn);
+    if (saved) return { ...saved, trace };
     if (result.finishReason !== 'stop' || result.steps.some(step =>
       step.content.some(part => part.type === 'tool-error') || step.toolCalls.some(call => call.invalid))) {
       return { kind: 'unfinished', reason: '工具呼叫未完成或已達回合上限', trace };
@@ -132,12 +131,12 @@ export async function assess(
     const reply = finalReply.parse(JSON.parse(result.text));
     if (archive.kind === 'case-mismatch' || archive.kind === 'changed-selection') {
       if (reply.kind !== 'ask') throw new Rejected('歸檔案件尚待釐清');
-      const question = archive.kind === 'case-mismatch'
-        ? `來源 ${archive.sourceId} 屬於 ${archive.sourceCaseId}，您指定的目標是 ${archive.targetCaseId}。請確認要歸檔的來源與案件。`
-        : '本次選了不同的歸檔資料。請確認要歸檔的來源與案件。';
-      return { kind: 'ask', question, trace };
+      const evidence = archive.kind === 'case-mismatch'
+        ? { kind: archive.kind, observed: archive.observed, targetCaseId: archive.mismatch.targetCaseId }
+        : archive;
+      return { ...service.saveAsk(turn, evidence), trace };
     }
-    if (reply.kind === 'ask') return { kind: 'ask', question: '請提供案件編號或其他能辨識案件的線索。', trace };
+    if (reply.kind === 'ask') return { ...service.saveAsk(turn, { kind: 'missing-context' }), trace };
     const seen = reads.get(reply.sourceId);
     if (!seen || seen.version !== reply.version) throw new Rejected('回答缺少本回合讀取的來源');
     const current = service.readSource(turn, seen.sourceId);

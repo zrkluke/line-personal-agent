@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,3 +41,14 @@ export async function propose(service: CaseService, eventId = turn.eventId, acto
 export const click = (p: Awaited<ReturnType<typeof propose>>) => ({
   actorId: p.actorId, eventId: 'approve-1', proposalId: p.proposalId, revision: p.revision,
 });
+
+export async function startWorker(t: TestContext, job: unknown) {
+  const child = fork(new URL('./worker.ts', import.meta.url), [JSON.stringify(job)], {
+    execArgv: ['--import','tsx'], stdio: ['ignore','ignore','inherit','ipc'],
+  });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const exit = once(child, 'exit');
+  const ready = await Promise.race([once(child, 'message'), exit]);
+  assert.equal(ready[0], 'ready');
+  return { child, exit };
+}

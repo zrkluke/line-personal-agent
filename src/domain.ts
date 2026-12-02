@@ -26,6 +26,14 @@ export type Proposal = z.infer<typeof proposal>;
 export const approval = z.strictObject({ actorId, eventId, proposalId, revision: version });
 export const request = z.strictObject({ actorId, eventId, prompt: z.string().min(1).max(2000) });
 export type Request = z.infer<typeof request>;
+export const archiveSelection = z.strictObject({
+  intent: z.literal('propose-archive'), actorId, eventId, requestEventId: eventId,
+  revision: z.literal(1), caseId, sourceId, sourceVersion: version,
+});
+
+export type Ask = {
+  kind: 'ask'; question: string; requestEventId: EventId; revision: 1; expiresAt: number;
+};
 
 const op = z.object({ operationKey });
 export const operation = z.discriminatedUnion('state', [

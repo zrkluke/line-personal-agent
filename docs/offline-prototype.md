@@ -11,6 +11,7 @@ npm ci --ignore-scripts
 npm run check
 npm test
 npm run demo
+npm run demo:clarification
 ```
 
 首次安裝會下載鎖定版本的公開 npm 套件；測試與示範不需要模型、LINE 或 Google 憑證。不要為這個示範填入 `.env` 或設定雲端帳單。
@@ -34,11 +35,11 @@ npm run demo
 - 中斷恢復以同一主機的行程識別碼判斷。只能確認已退出的工作者會轉為結果不明；跨主機、行程識別碼重用及背景核對尚未實作。
 - 歸檔端是替身，不會新增或移動 Google Drive 檔案；OAuth 與附件下載尚未串接。
 - 沒有 OCR、掃描 PDF、實際行事曆或主動 LINE 通知。
-- 原型資料格式尚未穩定，沒有開發快照之間的資料庫遷移。
+- 本輪啟動時加建補問資料表，測試確認保留既有提案、批准與收據。其他開發快照之間的資料庫遷移仍未建立。
 
 型別檢查採用專案的 `skipLibCheck: true`。關閉後，獨立複查發現鎖定的 SDK 套件宣告檔有 25 個診斷；因此目前通過代表專案程式的型別檢查，不包含所有相依套件宣告檔的相容性驗收。
 
 下一階段使用同一批合成案例驗證免費宿主與真實模型，通過後才連接私人 LINE 及 Google 測試帳號。實作邊界見 [Agent 設計](agent-design.md)，平台限制見 [技術評估](technology-platform-evaluation.md)。
 
 
-2026-12-02 進度：已新增需明確執行的真實模型測試入口，離線測試增加至 52 項。真實模型完整驗收尚未通過，結果與限制見 [Workers AI 驗證紀錄](workers-ai-verification.md)。上述 npm test 與 npm run demo 仍不呼叫模型 API。
+2026-12-02 最新進度：補問接續功能通過 94 項離線測試。`npm run demo:clarification` 示範重開資料庫取回補問、錯選拒絕、明確選擇、待確認及只執行一次的模擬歸檔。此指令使用固定合成步驟，尚非互動選單。全部離線測試與示範不呼叫模型 API。額外真實模型回歸仍有補問格式失敗，詳見 [補問接續驗證](clarification-resume-verification.md)。

@@ -50,7 +50,7 @@ test('SDK 可用完整 128 字元案件 ID 查詢，保留 ID 頭尾空白', asy
   await assess(service, turn, model);
   assert.deepEqual(nextFindResult(model), [{ caseId: id, name: '完整編號測試' }]);
   const tooLong = script(step(call('findCases', { query: id + 'x' })), textStep('{"kind":"ask"}'));
-  assert.equal((await assess(service, turn, tooLong)).kind, 'unfinished');
+  assert.equal((await assess(service, { ...turn, eventId: 'too-long' }, tooLong)).kind, 'unfinished');
 });
 
 test('同名案件可補問，同一回合已讀的來源可回答', async t => {

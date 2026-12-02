@@ -39,4 +39,8 @@ export const schema = `
     proposalId TEXT PRIMARY KEY REFERENCES proposals, operationKey TEXT NOT NULL REFERENCES operations
   ) STRICT;
   CREATE INDEX IF NOT EXISTS approvals_for_operation ON operation_approvals(operationKey);
+  CREATE TABLE IF NOT EXISTS clarifications (
+    requestEventId TEXT PRIMARY KEY REFERENCES events, cause TEXT NOT NULL, expiresAt INTEGER NOT NULL,
+    selectionEventId TEXT UNIQUE REFERENCES events
+  ) STRICT;
 `;

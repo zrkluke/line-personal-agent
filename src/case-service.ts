@@ -2,12 +2,27 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
-  approval, archiveResult, caseSummary, operation, operationKey, proposal,
-  Rejected, source, type ActorId, type Archive, type CaseId, type EventId,
+  actorId, approval, archiveResult, archiveSelection, caseId, caseSummary, eventId, operation, operationKey, proposal,
+  Rejected, source, sourceId, version, type ActorId, type Archive, type Ask, type CaseId, type EventId,
   type Operation, type OperationKey, type Proposal, type ProposalId, type Request,
   type Source, type SourceId,
 } from './domain.js';
 import { schema } from './schema.js';
+
+const lifetime = 15 * 60 * 1000;
+const requestBinding = z.tuple([z.literal('request'), actorId, z.string()]);
+const askCause = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('missing-context') }),
+  z.strictObject({ kind: z.literal('changed-selection') }),
+  z.strictObject({ kind: z.literal('case-mismatch'), sourceId, sourceCaseId: caseId, targetCaseId: caseId, sourceVersion: version }),
+]);
+type AskEvidence =
+  | { kind: 'missing-context' | 'changed-selection' }
+  | { kind: 'case-mismatch'; observed: Source; targetCaseId: CaseId };
+const clarification = z.object({
+  requestEventId: eventId, cause: z.string().transform(s => askCause.parse(JSON.parse(s))),
+  expiresAt: z.number().int(), selectionEventId: eventId.nullable(),
+});
 
 function archiveKey(p: Proposal) {
   const parts = ['archive', p.caseId, p.sourceId, p.sourceVersion, p.destination];
@@ -57,19 +72,73 @@ export class CaseService {
   begin(input: Request) {
     return this.transaction(() => {
       this.bindRequest(input);
-      const row = this.db.prepare(`
-        SELECT p.*, a.operationKey FROM proposals p LEFT JOIN operation_approvals a USING(proposalId)
-        WHERE p.eventId=?
-      `).get(input.eventId);
-      if (!row) return;
-      const snapshot = proposal.parse(row);
-      if (snapshot.actorId !== input.actorId) throw new Rejected('提案與請求的操作者不符');
-      if (row.operationKey !== null) {
-        this.validateAccess(snapshot);
-        return { kind: 'recorded', operation: this.status(operationKey.parse(row.operationKey)) } as const;
+      return this.savedResult(input);
+    });
+  }
+
+  private proposalResult(input: Pick<Request, 'eventId' | 'actorId'>) {
+    const row = this.db.prepare(`
+      SELECT p.*, a.operationKey FROM proposals p LEFT JOIN operation_approvals a USING(proposalId)
+      WHERE p.eventId=?
+    `).get(input.eventId);
+    if (!row) return;
+    const snapshot = proposal.parse(row);
+    if (snapshot.actorId !== input.actorId) throw new Rejected('提案與請求的操作者不符');
+    if (row.operationKey !== null) {
+      this.validateAccess(snapshot);
+      return { kind: 'recorded', operation: this.status(operationKey.parse(row.operationKey)) } as const;
+    }
+    this.validateSnapshot(snapshot);
+    return { kind: 'pending', proposal: snapshot } as const;
+  }
+
+  private getClarification(root: EventId) {
+    const row = this.db.prepare('SELECT * FROM clarifications WHERE requestEventId=?').get(root);
+    return row && clarification.parse(row);
+  }
+
+  private savedResult(input: Request) {
+    const result = this.proposalResult(input);
+    if (result) return result;
+    const ask = this.getClarification(input.eventId);
+    if (ask) return this.renderAsk(input.actorId, ask);
+  }
+
+  private renderAsk(actor: ActorId, ask: z.infer<typeof clarification>): Ask {
+    if (ask.expiresAt <= this.now()) throw new Rejected('補問已過期，請送出新請求');
+    const { cause } = ask;
+    let question = '請提供案件編號或其他能辨識案件的線索。如要提出歸檔建議，請選擇案件、來源及您看過的來源版本。';
+    if (cause.kind === 'changed-selection') question = '本次選了不同的歸檔資料。請確認要歸檔的案件、來源及來源版本。';
+    if (cause.kind === 'case-mismatch') {
+      const visible = this.db.prepare(`
+        SELECT 1 FROM sources s JOIN source_access a USING(sourceId) JOIN case_access c USING(caseId)
+        JOIN case_access target ON target.actorId=c.actorId AND target.caseId=?
+        WHERE a.actorId=? AND c.actorId=a.actorId AND s.active=1 AND s.sourceId=? AND s.caseId=? AND s.version=?
+      `).get(cause.targetCaseId, actor, cause.sourceId, cause.sourceCaseId, cause.sourceVersion);
+      if (visible) question = `來源 ${cause.sourceId} 第 ${cause.sourceVersion} 版屬於 ${cause.sourceCaseId}，您指定的目標是 ${cause.targetCaseId}。請確認要歸檔的案件、來源及來源版本。`;
+    }
+    return { kind: 'ask', question, requestEventId: ask.requestEventId, revision: 1, expiresAt: ask.expiresAt };
+  }
+
+  saveAsk(input: Request, evidence: AskEvidence) {
+    return this.transaction(() => {
+      this.bindRequest(input);
+      const previous = this.savedResult(input);
+      if (previous) return previous;
+      let cause: z.infer<typeof askCause>;
+      if (evidence.kind === 'case-mismatch') {
+        const current = this.validateRead(input, evidence.observed);
+        if (current.caseId === evidence.targetCaseId) throw new Rejected('案件並無衝突');
+        this.requireCaseAccess(input.actorId, evidence.targetCaseId);
+        cause = { kind: 'case-mismatch', sourceId: current.sourceId, sourceCaseId: current.caseId,
+          sourceVersion: current.version, targetCaseId: evidence.targetCaseId };
+      } else {
+        cause = { kind: evidence.kind };
       }
-      this.validateSnapshot(snapshot);
-      return { kind: 'pending', proposal: snapshot } as const;
+      const expiresAt = this.now() + lifetime;
+      this.db.prepare('INSERT INTO clarifications(requestEventId,cause,expiresAt) VALUES (?,?,?)')
+        .run(input.eventId, JSON.stringify(askCause.parse(cause)), expiresAt);
+      return this.renderAsk(input.actorId, { requestEventId: input.eventId, cause, expiresAt, selectionEventId: null });
     });
   }
 
@@ -135,18 +204,22 @@ export class CaseService {
     return this.transaction(() => {
       const current = this.validateRead(input, observed);
       if (current.caseId !== targetCaseId) {
-        const visible = this.db.prepare('SELECT 1 FROM case_access WHERE actorId=? AND caseId=?')
-          .get(input.actorId, targetCaseId);
-        if (!visible) throw new Rejected('目標案件無法使用');
+        this.requireCaseAccess(input.actorId, targetCaseId);
         return { kind: 'case-mismatch', sourceId: current.sourceId, sourceCaseId: current.caseId, targetCaseId } as const;
       }
       return { kind: 'ready', sourceId: current.sourceId, targetCaseId: current.caseId, version: current.version } as const;
     });
   }
 
+  private requireCaseAccess(actor: ActorId, target: CaseId) {
+    const visible = this.db.prepare('SELECT 1 FROM case_access WHERE actorId=? AND caseId=?').get(actor, target);
+    if (!visible) throw new Rejected('目標案件無法使用');
+  }
+
   propose(input: Request, observed: Source, targetCase: CaseId, reason: string): Proposal {
     return this.transaction(() => {
       const current = this.validateRead(input, observed);
+      if (this.getClarification(input.eventId)) throw new Rejected('本請求已補問，請由操作者選擇來源與案件');
       if (current.caseId !== targetCase) throw new Rejected('案件或來源版本不符');
       const previous = this.db.prepare('SELECT * FROM proposals WHERE eventId=?').get(input.eventId);
       if (previous) {
@@ -158,19 +231,71 @@ export class CaseService {
         this.validateSnapshot(saved);
         return saved;
       }
-      const target = this.db.prepare('SELECT destination FROM cases WHERE caseId=?').get(targetCase);
-      const destination = z.object({ destination: z.string().min(1).max(128) }).parse(target).destination;
-      const snapshot = proposal.parse({
-        proposalId: randomUUID(), actorId: input.actorId, caseId: targetCase, sourceId: observed.sourceId,
-        sourceVersion: observed.version, revision: 1, destination, reason, expiresAt: this.now() + 900_000,
-      });
-      this.db.prepare(`
-        INSERT INTO proposals (proposalId,eventId,actorId,caseId,sourceId,sourceVersion,revision,destination,reason,expiresAt)
-        VALUES (?,?,?,?,?,?,?,?,?,?)
-      `).run(snapshot.proposalId, input.eventId, input.actorId, targetCase, observed.sourceId, observed.version,
-        snapshot.revision, destination, reason, snapshot.expiresAt);
-      return snapshot;
+      return this.insertProposal(input, current, reason);
     });
+  }
+
+  private insertProposal(input: Request, current: Source, reason: string) {
+    const target = this.db.prepare('SELECT destination FROM cases WHERE caseId=?').get(current.caseId);
+    const destination = z.object({ destination: z.string().min(1).max(128) }).parse(target).destination;
+    const snapshot = proposal.parse({
+      proposalId: randomUUID(), actorId: input.actorId, caseId: current.caseId, sourceId: current.sourceId,
+      sourceVersion: current.version, revision: 1, destination, reason, expiresAt: this.now() + lifetime,
+    });
+    this.db.prepare(`
+      INSERT INTO proposals (proposalId,eventId,actorId,caseId,sourceId,sourceVersion,revision,destination,reason,expiresAt)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
+    `).run(snapshot.proposalId, input.eventId, input.actorId, current.caseId, current.sourceId, current.version,
+      snapshot.revision, destination, reason, snapshot.expiresAt);
+    return snapshot;
+  }
+
+  selectArchive(selection: z.input<typeof archiveSelection>) {
+    const parsed = archiveSelection.safeParse(selection);
+    if (!parsed.success) {
+      const envelope = z.object({ eventId }).safeParse(selection);
+      if (envelope.success) this.transaction(() => {
+        const fingerprint = createHash('sha256').update(JSON.stringify(selection)).digest('hex');
+        this.bindEvent(envelope.data.eventId, ['invalid-archive-selection', fingerprint]);
+        this.db.prepare('UPDATE events SET denial=? WHERE eventId=?').run('選擇事件格式不符', envelope.data.eventId);
+      });
+      throw new Rejected('選擇事件格式不符');
+    }
+    const input = parsed.data;
+    const outcome = this.transaction(() => {
+      const event = this.bindEvent(input.eventId, [input.intent, input.actorId, input.requestEventId,
+        input.revision, input.caseId, input.sourceId, input.sourceVersion]);
+      if (event.denial) return new Rejected(event.denial);
+      const ask = this.getClarification(input.requestEventId);
+      const root = { eventId: input.requestEventId, actorId: input.actorId };
+      if (ask?.selectionEventId === input.eventId) {
+        const saved = this.proposalResult(root);
+        if (!saved) throw new Error('選擇事件缺少提案');
+        return saved;
+      }
+      try {
+        const row = this.db.prepare('SELECT binding FROM events WHERE eventId=?').get(root.eventId);
+        if (!ask || typeof row?.binding !== 'string') throw new Rejected('無法回應此補問');
+        const [, owner, prompt] = requestBinding.parse(JSON.parse(row.binding));
+        if (owner !== input.actorId) throw new Rejected('無法回應此補問');
+        if (ask.selectionEventId) throw new Rejected('補問已有選擇');
+        if (ask.expiresAt <= this.now()) throw new Rejected('補問已過期，請送出新請求');
+        const current = this.lookupSource(owner, input.sourceId);
+        if (current.caseId !== input.caseId || current.version !== input.sourceVersion) {
+          throw new Rejected('案件或來源版本不符');
+        }
+        this.db.prepare('UPDATE clarifications SET selectionEventId=? WHERE requestEventId=?')
+          .run(input.eventId, root.eventId);
+        const saved = this.insertProposal({ ...root, prompt }, current, '操作者已選擇此案件與來源版本，要求提出歸檔建議。');
+        return { kind: 'pending', proposal: saved } as const;
+      } catch (error) {
+        if (!(error instanceof Rejected)) throw error;
+        this.db.prepare('UPDATE events SET denial=? WHERE eventId=?').run(error.message, input.eventId);
+        return error;
+      }
+    });
+    if (outcome instanceof Rejected) throw outcome;
+    return outcome;
   }
 
   private loadProposal(id: ProposalId) {
