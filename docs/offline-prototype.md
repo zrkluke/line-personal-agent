@@ -12,6 +12,7 @@ npm run check
 npm test
 npm run demo
 npm run demo:clarification
+npm run demo:line-webhook
 ```
 
 首次安裝會下載鎖定版本的公開 npm 套件；測試與示範不需要模型、LINE 或 Google 憑證。不要為這個示範填入 `.env` 或設定雲端帳單。
@@ -29,7 +30,7 @@ npm run demo:clarification
 ## 與實際串接的差異
 
 - 模型回覆由腳本提供，沒有呼叫 Workers AI 或其他模型服務。
-- 呼叫端使用合成操作者，尚未接 LINE webhook 驗簽、身分綁定或客戶群組。
+- Agent 示範仍使用合成操作者。另有本機 LINE 驗簽、白名單綁定及保存入口，尚未串接 Agent、真實帳號或客戶群組。
 - 來源片段已預先綁定案件，沒有案件登記介面，也未驗證未知文件的案件判斷。
 - SQLite 是本機開發用儲存。程式使用 Node.js 原生 SQLite，不能直接部署至 Workers，不代表 D1 或正式部署已驗收。
 - 中斷恢復以同一主機的行程識別碼判斷。只能確認已退出的工作者會轉為結果不明；跨主機、行程識別碼重用及背景核對尚未實作。
@@ -42,4 +43,8 @@ npm run demo:clarification
 下一階段使用同一批合成案例驗證免費宿主與真實模型，通過後才連接私人 LINE 及 Google 測試帳號。實作邊界見 [Agent 設計](agent-design.md)，平台限制見 [技術評估](technology-platform-evaluation.md)。
 
 
-2026-12-02 最新進度：已修正合法補問因停止標記而被拒絕的問題。型別檢查、161 項離線測試、兩個示範及最後四個真模型合成案例全部通過；真模型重驗也實際走過新增的 stop 終答路徑。來源權限、版本、人工批准與呼叫上限維持。詳見 [終答停止標記修正](terminal-stop-verification.md)。有限合成驗證不代表所有自然語言或外部串接已完成。 `npm run demo:clarification` 仍使用固定合成步驟展示補問接續，不是互動選單。
+2026-12-02 最新進度：已完成 LINE 本機收件原型：原始內容驗簽、伺服器白名單身分、整批保存及重送去重。型別檢查、179 項離線測試與三個本機示範通過。尚未接上真實 LINE、Agent 工作者或 Google。詳見 [LINE 本機收件原型](line-webhook-prototype.md)。
+
+新增繁中口語套件後，真模型仍有過度補問；同名案個別測試通過，唯讀案逾時，衝突案尚未執行，不能宣稱整組通過。詳見 [繁中口語案例驗證](zh-scenarios-verification.md)。
+
+`npm run demo:clarification` 使用固定合成步驟展示補問接續；`npm run demo:line-webhook` 在本機自行送出合成簽章請求後結束，不是持續運作的 LINE 服務。

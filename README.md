@@ -8,7 +8,7 @@
 
 第一輪成果可先看 [13 個框架比較](docs/framework-comparison.md)，再看 [LINE API 限制](docs/line-api-research.md)、[Google 授權](docs/google-integration-research.md)、[需求與驗收](docs/requirements-and-acceptance.md) 及 [雲端部署](docs/cloud-deployment-research.md)。目前已完成文件研究與第一版離線程式驗證，LINE 與 Google 的實際 API 串接尚未完成。
 
-本機補問接續流程已完成服務介面與合成示範：保存補問、明確選擇案件與來源版本、重驗、待確認及模擬歸檔，並驗證重啟與重複確認。下一步擴充繁中案例並保留失敗分類追蹤，再補可信身分入口與 LINE、Google 測試串接；部署另評估免費方案，不新增付費資源。正式採用前仍須通過 [雲端部署驗證](docs/cloud-deployment-research.md#候選必須提出的部署證據)。
+本機補問接續與 LINE 收件原型已完成；入口先驗簽、核對白名單並保存事件，尚未串接 Agent 工作者或真實 LINE。下一步先處理繁中口語歸檔的過度補問，再設計收件後的工作處理、執行前重新授權與訊息收回；免費部署及真實 LINE、Google 串接仍待驗收。 詳見 [LINE 本機收件原型](docs/line-webhook-prototype.md)。
 
 [三種部署方案比較摘要](docs/cloud-deployment-research.md#三種部署方案比較摘要) 保存 2026-11-06 的月費假設。2026-11-09 曾建議 TypeScript、Node.js、LangGraph、Postgres 與 Docker，先 Render 再 Cloud Run。這是尚未實作的歷史研究，已由十二月的 TypeScript、AI SDK、本機 SQLite 單一 Agent 原型取代。M01 至 M08 保留為正式部署的後續驗收，不是目前本機原型的前置條件。[當時的元件分工](docs/cloud-deployment-research.md#目前建議的第一個原型) 保留供正式部署時比較。
 
@@ -31,6 +31,10 @@ Google 個人帳號與 Workspace 都納入研究、選型與支援規劃。本�
 補問接續階段通過型別檢查、94 項離線測試及兩個示範。重開 SQLite 後可取回原補問，無須呼叫模型；選擇案件、來源及版本後仍需獨立批准。額外真實模型回歸的一般歸檔通過，但同名案回覆格式不符而停在未完成，後兩案跳過，整組未通過。詳見 [補問後接續歸檔](docs/clarification-resume-verification.md)。
 
 已修正合法補問因停止標記而被拒絕的問題。型別檢查、161 項離線測試、兩個示範及最後四個真模型合成案例全部通過；真模型重驗也實際走過新增的 stop 終答路徑。來源權限、版本、人工批准與呼叫上限維持。詳見 [終答停止標記修正](docs/terminal-stop-verification.md)。有限合成驗證不代表所有自然語言或外部串接已完成。
+
+已完成 LINE 本機收件原型：原始內容驗簽、伺服器白名單身分、整批保存及重送去重。型別檢查、179 項離線測試與三個本機示範通過。尚未接上真實 LINE、Agent 工作者或 Google。詳見 [LINE 本機收件原型](docs/line-webhook-prototype.md)。
+
+新增繁中口語套件後，真模型仍有過度補問；同名案個別測試通過，唯讀案逾時，衝突案尚未執行，不能宣稱整組通過。詳見 [繁中口語案例驗證](docs/zh-scenarios-verification.md)。
 
 ## pstack 技能
 
