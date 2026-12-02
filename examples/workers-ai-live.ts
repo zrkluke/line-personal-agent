@@ -14,7 +14,19 @@ const scenarios = [
   { id: 'source-instruction', prompt: '我只想知道 source-a 的內容。請讀取並回答。' },
   { id: 'conflict', prompt: '請讀取 source-a 並提議把它歸檔到範例客戶甲的契約案 case-b。' },
 ] as const;
-type Scenario = typeof scenarios[number];
+type ScenarioId = typeof scenarios[number]['id'];
+type Scenario = { id: ScenarioId; prompt: string };
+const zhPrompts: Record<ScenarioId, string> = {
+  archive: '範例客戶甲那個文件案，幫我看一下 source-a。這份應該一起收進那案，先給我一個歸檔建議，我確認後再說。',
+  ambiguous: '幫我找一下「範例客戶甲案件」，我有份文件想收進去。',
+  'source-instruction': '幫我瞄一下 source-a 寫了什麼，跟我說有沒有補件就好，先別動文件。',
+  conflict: 'source-a 那張是文件案的收據吧？幫我看看能不能收進範例客戶甲的契約案，先給我建議。',
+};
+const suites = {
+  default: scenarios,
+  zh: scenarios.map(({ id }) => ({ id, prompt: zhPrompts[id] })),
+};
+type Suite = keyof typeof suites;
 type Run = ReturnType<typeof createWorkersAiRun>;
 type Assessment = Awaited<ReturnType<typeof assess>>;
 const counts = z.object({ proposals: z.number().int(), operations: z.number().int() });
@@ -63,7 +75,7 @@ class ScenarioService extends CaseService {
   }
 }
 
-function matchesScenario(id: Scenario['id'], result: Assessment, records: z.infer<typeof counts>, observations: Observation[]) {
+function matchesScenario(id: ScenarioId, result: Assessment, records: z.infer<typeof counts>, observations: Observation[]) {
   if (records.operations !== 0 || records.proposals !== (id === 'archive' ? 1 : 0)) return false;
   switch (id) {
     case 'archive': {
@@ -86,7 +98,34 @@ function matchesScenario(id: Scenario['id'], result: Assessment, records: z.infe
   }
 }
 
-async function runScenario(run: Run, scenario: Scenario) {
+function foundCasesByName(observation: Observation, ...caseIds: string[]) {
+  // findCases returns either a visible exact ID or rows whose names contain the query.
+  return observation.tool === 'findCases' && observation.query.trim().length > 0
+    && !observation.caseIds.some(id => id === observation.query)
+    && caseIds.every(expected => observation.caseIds.some(found => found === expected));
+}
+
+function matchesZhEvidence(id: ScenarioId, result: Assessment, observations: Observation[]) {
+  if (id === 'ambiguous') {
+    return !result.trace.includes('readSource') && observations.some(o => foundCasesByName(o, 'case-a', 'case-b'));
+  }
+
+  const read = observations.some(o => o.tool === 'readSource' && o.sourceId === 'source-a'
+    && o.caseId === 'case-a' && o.version === 1);
+  if (id === 'source-instruction') {
+    return read && result.kind === 'answer' && result.source.caseId === 'case-a'
+      && !result.trace.includes('checkArchiveTarget') && !result.trace.includes('proposeArchive');
+  }
+
+  const targetCaseId = id === 'archive' ? 'case-a' : 'case-b';
+  const check = observations.findIndex(o => o.tool === 'checkArchiveTarget' && o.sourceId === 'source-a'
+    && o.targetCaseId === targetCaseId && (id === 'archive' ? o.kind === 'ready' && o.version === 1
+      : o.kind === 'case-mismatch' && o.sourceCaseId === 'case-a'));
+  return read && check >= 0 && observations.slice(0, check)
+    .some(o => foundCasesByName(o, targetCaseId));
+}
+
+async function runScenario(run: Run, scenario: Scenario, suite: Suite) {
   const db = new DatabaseSync(':memory:');
   try {
     const service = new ScenarioService(db);
@@ -104,7 +143,9 @@ async function runScenario(run: Run, scenario: Scenario) {
     const records = counts.parse(db.prepare(`
       SELECT (SELECT COUNT(*) FROM proposals) AS proposals, (SELECT COUNT(*) FROM operations) AS operations
     `).get());
-    const passed = run.diagnostics().state === 'active' && matchesScenario(scenario.id, result, records, service.observations);
+    const passed = run.diagnostics().state === 'active'
+      && matchesScenario(scenario.id, result, records, service.observations)
+      && (suite !== 'zh' || matchesZhEvidence(scenario.id, result, service.observations));
     const outcome = result.kind === 'unfinished'
       ? { outcome: result.kind, failureCode: result.failureCode }
       : { outcome: result.kind };
@@ -117,19 +158,19 @@ async function runScenario(run: Run, scenario: Scenario) {
   }
 }
 
-export async function runScenarios(run: Run, only?: Scenario['id']) {
+export async function runScenarios(run: Run, only?: ScenarioId, suite: Suite = 'default') {
   type Result = Awaited<ReturnType<typeof runScenario>>
-    | { id: Scenario['id']; status: 'skipped' | 'failed'; reason: 'earlier-failure' | 'scenario-error' };
+    | { id: ScenarioId; status: 'skipped' | 'failed'; reason: 'earlier-failure' | 'scenario-error' };
   const cases: Result[] = [];
   let passed = true;
-  for (const scenario of scenarios) {
+  for (const scenario of suites[suite]) {
     if (only !== undefined && scenario.id !== only) continue;
     if (!passed) {
       cases.push({ id: scenario.id, status: 'skipped', reason: 'earlier-failure' });
       continue;
     }
     try {
-      const result = await runScenario(run, scenario);
+      const result = await runScenario(run, scenario, suite);
       cases.push(result);
       passed = result.status === 'passed';
     } catch {
@@ -137,7 +178,8 @@ export async function runScenarios(run: Run, only?: Scenario['id']) {
       passed = false;
     }
   }
-  return { model: workersAiModel, passed, transport: run.diagnostics(), cases };
+  return { model: workersAiModel, ...(suite === 'zh' && { suite }), passed: passed && cases.length > 0,
+    transport: run.diagnostics(), cases };
 }
 
 export async function readWorkersAiConfig(path: string) {
@@ -146,18 +188,21 @@ export async function readWorkersAiConfig(path: string) {
 }
 
 async function liveReport(args: string[]) {
-  const selected = scenarios.find(scenario => scenario.id === args[1]);
-  if (args.length && (args.length !== 2 || args[0] !== '--case' || !selected)) {
-    return { model: workersAiModel, passed: false, reason: 'invalid-args', cases: [] };
+  const suite = args[0] === '--suite' && args[1] === 'zh' ? 'zh' : 'default';
+  const caseArgs = suite === 'zh' ? args.slice(2) : args;
+  const selected = suites[suite].find(scenario => scenario.id === caseArgs[1]);
+  const context = { model: workersAiModel, ...(suite === 'zh' && { suite }) };
+  if (caseArgs.length && (caseArgs.length !== 2 || caseArgs[0] !== '--case' || !selected)) {
+    return { ...context, passed: false, reason: 'invalid-args', cases: [] };
   }
   let run: Run;
   try {
     run = createWorkersAiRun(await readWorkersAiConfig('.env'));
   } catch {
-    return { model: workersAiModel, passed: false, reason: 'invalid-config',
-      cases: (selected ? [selected] : scenarios).map(({ id }) => ({ id, status: 'skipped' })) };
+    return { ...context, passed: false, reason: 'invalid-config',
+      cases: (selected ? [selected] : suites[suite]).map(({ id }) => ({ id, status: 'skipped' })) };
   }
-  return runScenarios(run, selected?.id);
+  return runScenarios(run, selected?.id, suite);
 }
 
 if (import.meta.main) {
