@@ -8,6 +8,14 @@
 
 第一輪成果可先看 [13 個框架比較](docs/framework-comparison.md)，再看 [LINE API 限制](docs/line-api-research.md)、[Google 授權](docs/google-integration-research.md)、[需求與驗收](docs/requirements-and-acceptance.md) 及 [雲端部署](docs/cloud-deployment-research.md)。目前已完成文件研究與第一版離線程式驗證，LINE 與 Google 的實際 API 串接尚未完成。
 
+目前先完成本機補問後的接續流程：使用者明確選擇案件與來源，保存選擇後重新驗證，再建立待確認提案並模擬歸檔；同時驗證重啟與重複確認。通過後才評估免費部署及 LINE、Google 串接，不新增付費資源。正式採用前仍須通過 [雲端部署驗證](docs/cloud-deployment-research.md#候選必須提出的部署證據)。
+
+[三種部署方案比較摘要](docs/cloud-deployment-research.md#三種部署方案比較摘要) 保存 2026-11-06 的月費假設。2026-11-09 曾建議 TypeScript、Node.js、LangGraph、Postgres 與 Docker，先 Render 再 Cloud Run。這是尚未實作的歷史研究，已由十二月的 TypeScript、AI SDK、本機 SQLite 單一 Agent 原型取代。M01 至 M08 保留為正式部署的後續驗收，不是目前本機原型的前置條件。[當時的元件分工](docs/cloud-deployment-research.md#目前建議的第一個原型) 保留供正式部署時比較。
+
+[跨平台部署與搬移成本研究](docs/deployment-portability-research.md) 說明重新評估的理由、各方案要改哪些部分、一次性投入與持續費用，以及切換和回復方式。[M01 至 M08 搬移驗收](docs/requirements-and-acceptance.md#跨平台搬移驗收) 包含同一套程式、資料、未完成任務、排程與授權的搬移，尚未實測。
+
+未來代管採客戶持有帳號與帳單，再授權代管者。[代管方式比較](docs/cloud-deployment-research.md#客戶持有帳號與帳單的代管方式) 說明三者的成員權限、跨客戶管理與費用影響；目前比較已計入 Render 多人管理需要的 Pro 工作區費用。
+
 Google 個人帳號與 Workspace 都納入研究、選型與支援規劃。本輪先用個人帳號實測；Workspace 因目前無法提供測試環境，保留相容性研究與後續實測項目，不以個人帳號結果宣稱 Workspace 已驗證。
 
 實際串接前請依 [LINE 與 Google 測試環境設定](docs/test-environment-setup.md) 準備帳號、雲端網址與憑證。公開 repo 只保存 [空白設定範本](.env.example)；實際密鑰與私人資料依 `.gitignore` 排除，雲端改由秘密管理服務提供。
