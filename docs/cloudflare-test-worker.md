@@ -1,6 +1,6 @@
 # Cloudflare Workers 本機測試版
 
-這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存待送回覆。Node.js 和 Workers 共用案件、按鈕及批准規則。模型與案件資料由本機測試入口注入，正式入口仍待配置模型和案件資料。實際 LINE 傳送與外部歸檔未接入 Workers。
+這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存並模擬交付回覆。Node.js 和 Workers 共用案件、按鈕、批准與交付規則。模型、案件與傳送端由本機測試入口注入。公開入口仍待配置外部模型、實際 LINE 傳送及 Drive 歸檔。
 
 ## 重跑驗證
 
@@ -29,5 +29,11 @@ npm run test:cloudflare -- C:/path/to/workerd.exe
 - 用舊版資料庫狀態重啟後，未完成事件會產生草稿，已完成事件保留原紀錄。缺少模型時保存的文字，在切換成本機模型後會由既有 alarm 自行處理。
 
 接收事件和排定 alarm 使用同一筆儲存交易。每個 Durable Object 依入列順序處理，領取時排定租約到期的恢復時間。模型呼叫在交易外執行。工作者必須持有有效租約才能保存案件異動、按鈕與回覆。草稿和事件完成狀態同交易提交。升級時只替尚未完成的舊收件補上工作。隊首需要模型時，若模型尚未配置，會保留待辦並延後喚醒。[SQLite 交易](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#transaction) · [Alarms](https://developers.cloudflare.com/durable-objects/api/alarms/)
+
+## 派送與交付紀錄
+
+派送前讀回原始已驗簽事件，重新核對收件者、案件權限、來源版本、提案期限與按鈕。重驗、記錄 `sending` 和排定進一步喚醒同交易提交，之後才呼叫傳送端。受理時保存回執，撤權時取消，確認未送出時記錄失敗。無法確認結果，或受理後尚未保存回執就中斷時，保留待核對狀態，不自動重送。
+
+同一個 alarm 管理案件待辦、可派送草稿與傳送中紀錄的到期檢查。未配置傳送端時保留待送草稿，等下一個有效事件或本機啟動訊號喚醒。已在傳送中的紀錄即使傳送端無法使用，也會按租約到期時間恢復。
 
 `wrangler.jsonc` 已定義 Worker 入口與 SQLite 類別，預設關閉公開 `workers.dev` 及預覽網址。本輪只執行本機 workerd。Cloudflare 帳號上的綁定、CPU、免費用量和實際 LINE 連線須另行驗證。

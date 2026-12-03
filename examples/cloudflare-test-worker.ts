@@ -2,6 +2,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
 import worker, { type WorkerEnv } from '../src/cloudflare/worker.js';
 import { LineInboxObject as Inbox } from '../src/cloudflare/line-inbox-object.js';
+import type { SendReply } from '../src/line-delivery-ledger.js';
 import { lineTextEvent } from '../src/line-events.js';
 import { replyDraft } from '../src/line-reply.js';
 
@@ -9,6 +10,7 @@ const testModelRequest = z.object({
   messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
 });
 const legacyEvents = z.tuple([lineTextEvent.strict(), lineTextEvent.strict()]);
+const transportMode = z.enum(['disabled', 'sent', 'failed', 'unknown', 'receipt-write-failure']);
 
 function toolReply(name: string, args: unknown) {
   return Response.json({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [
@@ -50,6 +52,12 @@ export class LineInboxObject extends Inbox {
   constructor(...args: ConstructorParameters<typeof Inbox>) {
     super(...args);
     this.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS fixture_model_disabled (disabled INTEGER PRIMARY KEY CHECK(disabled=1)) STRICT;
+      CREATE TABLE IF NOT EXISTS fixture_transport (mode TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS fixture_sends (
+        id INTEGER PRIMARY KEY, deliveryId TEXT NOT NULL, destination TEXT NOT NULL,
+        providerId TEXT NOT NULL, userId TEXT NOT NULL, message TEXT NOT NULL
+      ) STRICT;
       INSERT OR IGNORE INTO cases VALUES ('case-a','合成案件甲','fixture-folder-a');
       INSERT OR IGNORE INTO case_access VALUES ('fixture-actor','case-a');
       INSERT OR IGNORE INTO sources VALUES ('source-a','case-a',1,'合成來源摘錄',1);
@@ -58,11 +66,87 @@ export class LineInboxObject extends Inbox {
   }
 
   protected override model() {
+    if (this.storage.sql.exec('SELECT 1 FROM fixture_model_disabled').toArray().length) return;
     return provider.chatModel('fixture-model');
+  }
+
+  protected override transport(): SendReply | undefined {
+    const mode = transportMode.parse(this.storage.sql.exec('SELECT mode FROM fixture_transport').toArray()[0]?.mode ?? 'disabled');
+    if (mode === 'disabled') return;
+    return async ({ deliveryId, destination, providerId, userId, message, signal }) => {
+      signal.throwIfAborted();
+      this.storage.sql.exec(`
+        INSERT INTO fixture_sends(deliveryId,destination,providerId,userId,message) VALUES (?,?,?,?,?)
+      `, deliveryId, destination, providerId, userId, JSON.stringify(message));
+      if (mode === 'unknown') throw new Error('Synthetic transport result lost');
+      if (mode === 'failed') return { kind: 'failed' };
+      return { kind: 'sent', receipt: `fixture-receipt-${deliveryId}` };
+    };
   }
 
   override async fetch(request: Request) {
     const pathname = new URL(request.url).pathname;
+    if (pathname === '/test-delivery' && request.method === 'GET') {
+      return Response.json({
+        deliveries: this.storage.sql.exec(`
+          SELECT inbox.webhookEventId, deliveryId, state, startedAt, finishedAt, receipt
+          FROM line_deliveries JOIN inbox ON inbox.id=line_deliveries.workId ORDER BY inbox.id
+        `).toArray(),
+        sends: this.storage.sql.exec(`
+          SELECT deliveryId,destination,providerId,userId,message FROM fixture_sends ORDER BY id
+        `).toArray().map(({ message, ...send }) => ({ ...send, message: JSON.parse(z.string().parse(message)) })),
+      });
+    }
+    if (pathname === '/test-delivery' && request.method === 'POST') {
+      const mode = transportMode.parse(await request.json());
+      await this.storage.transaction(async () => {
+        this.storage.sql.exec('DELETE FROM fixture_transport');
+        this.storage.sql.exec('INSERT INTO fixture_transport(mode) VALUES (?)', mode);
+        if (mode === 'receipt-write-failure') this.storage.sql.exec(`
+          CREATE TRIGGER fixture_fail_receipt BEFORE UPDATE ON line_deliveries
+          WHEN NEW.state='sent' BEGIN SELECT RAISE(ABORT, 'Fixture receipt write failed'); END
+        `);
+        if (mode !== 'disabled') await this.storage.setAlarm(Date.now() + 100);
+      });
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === '/test-expire-delivery' && request.method === 'POST') {
+      const schedule = await this.storage.transaction(async () => {
+        const originalAlarm = await this.storage.getAlarm();
+        const sending = this.storage.sql.exec("SELECT deliveryId,leaseUntil FROM line_deliveries WHERE state='sending'").toArray();
+        this.storage.sql.exec('DROP TRIGGER fixture_fail_receipt');
+        this.storage.sql.exec("UPDATE line_deliveries SET leaseUntil=startedAt+1 WHERE state='sending'");
+        this.storage.sql.exec("UPDATE fixture_transport SET mode='sent'");
+        const alarm = Date.now() + 2_000;
+        await this.storage.setAlarm(alarm);
+        return { originalAlarm, sending, alarm };
+      });
+      return Response.json(schedule);
+    }
+    if (pathname === '/test-expired-work' && request.method === 'POST') {
+      const webhookEventId = lineTextEvent.shape.webhookEventId.parse(await request.json());
+      const seeded = await this.storage.transaction(async () => {
+        const updated = this.storage.sql.exec(`
+          UPDATE inbox_work SET attempts=1, attemptId=?, leaseUntil=?
+          WHERE reply IS NULL AND attempts=0 AND inboxId IN (
+            SELECT id FROM inbox WHERE webhookEventId=? AND completedAt IS NULL
+          )
+        `, crypto.randomUUID(), Date.now() - 1_000, webhookEventId);
+        if (updated.rowsWritten !== 1) return false;
+        this.storage.sql.exec('INSERT INTO fixture_model_disabled VALUES (1)');
+        await this.storage.setAlarm(Date.now() + 100);
+        return true;
+      });
+      return new Response(null, { status: seeded ? 204 : 409 });
+    }
+    if (pathname === '/test-source-access' && request.method === 'DELETE') {
+      this.storage.sql.exec('DELETE FROM source_access WHERE actorId=? AND sourceId=?', 'fixture-actor', 'source-a');
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === '/test-source-access' && request.method === 'PUT') {
+      this.storage.sql.exec('INSERT INTO source_access VALUES (?,?)', 'fixture-actor', 'source-a');
+      return new Response(null, { status: 204 });
+    }
     if (pathname === '/test-legacy-inbox' && request.method === 'POST') {
       const [pending, completed] = legacyEvents.parse(await request.json());
       const alarm = Date.now() + 2_000;
@@ -95,8 +179,12 @@ export class LineInboxObject extends Inbox {
   }
 
   override async alarm() {
-    await super.alarm();
-    console.log('TEST_ALARM_COMPLETED');
+    try {
+      await super.alarm();
+      console.log('TEST_ALARM_COMPLETED');
+    } finally {
+      console.log('TEST_ALARM_SETTLED');
+    }
   }
 }
 
@@ -112,6 +200,18 @@ export default {
       case '/__verify-source-version':
         return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
           .fetch(new Request('https://line-inbox.internal/test-source-version', { method: request.method }));
+      case '/__verify-delivery':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-delivery', request));
+      case '/__verify-expire-delivery':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-expire-delivery', request));
+      case '/__verify-expired-work':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-expired-work', request));
+      case '/__verify-source-access':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-source-access', request));
       case '/__verify-egress':
         return fetch('https://external.invalid/test');
       default:

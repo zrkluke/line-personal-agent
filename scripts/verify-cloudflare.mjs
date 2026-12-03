@@ -19,6 +19,7 @@ const sandbox = await mkdtemp(path.join(parent, 'line-worker-verify-'));
 const state = path.join(sandbox, 'state');
 const prodState = path.join(sandbox, 'prod-state');
 const legacyState = path.join(sandbox, 'legacy-state');
+const deliveryState = path.join(sandbox, 'delivery-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 let runtime;
@@ -101,14 +102,55 @@ async function probe() {
   return response.json();
 }
 
+function fixture(route, options) {
+  return fetch(runtime.origin + '/__verify-' + route, { signal: AbortSignal.timeout(5000), ...options });
+}
+
+async function deliveryProbe() {
+  const response = await fixture('delivery');
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+function setTransport(mode) {
+  return checkStatus(fixture('delivery', { method: 'POST', body: JSON.stringify(mode) }), 204);
+}
+
+async function drainDeliveries(mode = 'sent') {
+  const next = completedAlarms() + 1;
+  await setTransport(mode);
+  await waitForAlarms(next);
+  return deliveryProbe();
+}
+
+function delivery(proof, webhookEventId, expectedState) {
+  const record = proof.deliveries.find(row => row.webhookEventId === webhookEventId);
+  assert.equal(record?.state, expectedState, `unexpected delivery state for ${webhookEventId}`);
+  assert.match(record.deliveryId, /^[a-f0-9-]{36}$/);
+  assert.ok(Number.isSafeInteger(record.startedAt));
+  if (expectedState === 'sending') assert.equal(record.finishedAt, null);
+  else assert.ok(Number.isSafeInteger(record.finishedAt) && record.finishedAt >= record.startedAt);
+  assert.equal(record.receipt, expectedState === 'sent' ? `fixture-receipt-${record.deliveryId}` : null);
+  return record;
+}
+
+function witnessedSend(record, message) {
+  return { deliveryId: record.deliveryId, destination: synthetic.destination,
+    providerId: synthetic.provider, userId: synthetic.user, message };
+}
+
 function completedAlarms() {
   return runtime.diagnostics.match(/TEST_ALARM_COMPLETED/g)?.length ?? 0;
 }
 
-async function waitForAlarms(count, timeoutMs = 15_000) {
+function settledAlarms() {
+  return runtime.diagnostics.match(/TEST_ALARM_SETTLED/g)?.length ?? 0;
+}
+
+async function waitForAlarms(count, timeoutMs = 15_000, observedAlarms = completedAlarms) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline && completedAlarms() < count) await sleep(50);
-  assert.ok(completedAlarms() >= count, `expected ${count} completed alarms: ${runtime.diagnostics}`);
+  while (Date.now() < deadline && observedAlarms() < count) await sleep(50);
+  assert.ok(observedAlarms() >= count, `expected ${count} alarms: ${runtime.diagnostics}`);
 }
 
 async function submitAndDrain(...events) {
@@ -138,7 +180,7 @@ function button(reply, label) {
 }
 
 try {
-  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState)]);
+  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -177,6 +219,11 @@ const config :Workerd.Config = (
   await checkStatus(fetch(runtime.origin + '/__verify-legacy-inbox', { method: 'POST' }), 404);
   await checkStatus(fetch(runtime.origin + '/__verify-source-version', { method: 'POST' }), 404);
   await checkStatus(fetch(runtime.origin + '/__verify-egress'), 404);
+  await checkStatus(fixture('delivery'), 404);
+  await checkStatus(fixture('delivery', { method: 'POST' }), 404);
+  await checkStatus(fixture('expire-delivery', { method: 'POST' }), 404);
+  await checkStatus(fixture('expired-work', { method: 'POST' }), 404);
+  await checkStatus(fixture('source-access', { method: 'DELETE' }), 404);
   await checkStatus(signed(packet(event('production-entry-only'))), 200);
   await sleep(3_000);
   await stop();
@@ -313,6 +360,103 @@ const config :Workerd.Config = (
   assert.equal(draft(recovered, 'production-entry-only').kind, 'ask');
   assert.equal(recovered.alarm, null);
   console.log('PASS work deferred without a model resumes on its alarm when a model becomes available');
+  await stop();
+
+  await start('test.capnp', deliveryState);
+  const answer = event('delivery-answer', '讀取 source-a');
+  const archiveForDelivery = event('delivery-archive', '歸檔 source-a 到 case-a');
+  const drafts = await submitAndDrain(answer, archiveForDelivery);
+  assert.deepEqual(await deliveryProbe(), { deliveries: [], sends: [] });
+  const archiveDraft = draft(drafts, archiveForDelivery.webhookEventId);
+  const selectForDelivery = button(archiveDraft, '選擇此案件與來源');
+  const delivered = await drainDeliveries();
+  const answerRecord = delivery(delivered, answer.webhookEventId, 'sent');
+  const archiveRecord = delivery(delivered, archiveForDelivery.webhookEventId, 'sent');
+  assert.notEqual(answerRecord.deliveryId, archiveRecord.deliveryId);
+  assert.deepEqual(delivered.sends, [
+    witnessedSend(answerRecord, { text: '合成來源摘錄\n來源 source-a 第 1 版' }),
+    witnessedSend(archiveRecord, { text: archiveDraft.question, button: archiveDraft.button }),
+  ]);
+  await checkStatus(signed(packet({ ...answer, deliveryContext: { isRedelivery: true } }, archiveForDelivery)), 200);
+  assert.deepEqual(await drainDeliveries(), delivered);
+  console.log('PASS a real alarm delivers the authorized answer and selection button once with scoped recipient and receipt');
+
+  await setTransport('disabled');
+  const revoked = postback('delivery-revoked', selectForDelivery);
+  const revokedDraft = await submitAndDrain(revoked);
+  assert.equal(draft(revokedDraft, revoked.webhookEventId).kind, 'pending');
+  await checkStatus(fixture('source-access', { method: 'DELETE' }), 204);
+  const rejectedAccess = await drainDeliveries();
+  delivery(rejectedAccess, revoked.webhookEventId, 'cancelled');
+  assert.deepEqual(rejectedAccess.sends, delivered.sends);
+
+  await setTransport('disabled');
+  await checkStatus(fixture('source-access', { method: 'PUT' }), 204);
+  const archiveForVersion = event('delivery-archive-version', '歸檔 source-a 到 case-a');
+  const versionArchive = await submitAndDrain(archiveForVersion);
+  const versionSelect = button(draft(versionArchive, archiveForVersion.webhookEventId), '選擇此案件與來源');
+  const versionPostback = postback('delivery-version', versionSelect);
+  const versionDraft = await submitAndDrain(versionPostback);
+  assert.equal(draft(versionDraft, versionPostback.webhookEventId).kind, 'pending');
+  await checkStatus(fixture('source-version', { method: 'POST' }), 204);
+  const rejectedVersion = await drainDeliveries();
+  delivery(rejectedVersion, versionPostback.webhookEventId, 'cancelled');
+  delivery(rejectedVersion, archiveForVersion.webhookEventId, 'cancelled');
+  assert.deepEqual(rejectedVersion.sends, delivered.sends);
+  console.log('PASS saved pending approval drafts are cancelled without sending after source access revocation or version change');
+
+  const unknown = event('delivery-unknown');
+  await setTransport('disabled');
+  await submitAndDrain(unknown);
+  const ambiguous = await drainDeliveries('unknown');
+  const unknownRecord = delivery(ambiguous, unknown.webhookEventId, 'unknown');
+  assert.equal(ambiguous.sends.filter(send => send.deliveryId === unknownRecord.deliveryId).length, 1);
+  await checkStatus(signed(packet({ ...unknown, deliveryContext: { isRedelivery: true } })), 200);
+  assert.deepEqual(await drainDeliveries(), ambiguous);
+  const failed = event('delivery-failed');
+  await setTransport('disabled');
+  await submitAndDrain(failed);
+  const declined = await drainDeliveries('failed');
+  const failedRecord = delivery(declined, failed.webhookEventId, 'failed');
+  assert.equal(declined.sends.filter(send => send.deliveryId === failedRecord.deliveryId).length, 1);
+  console.log('PASS transport ambiguity and explicit rejection have distinct records, and ambiguous work is never sent twice');
+
+  await setTransport('disabled');
+  const lostReceipt = event('delivery-lost-receipt');
+  await submitAndDrain(lostReceipt);
+  const next = settledAlarms() + 1;
+  await setTransport('receipt-write-failure');
+  await waitForAlarms(next, 5_000, settledAlarms);
+  const uncertain = await deliveryProbe();
+  const interruptedRecord = delivery(uncertain, lostReceipt.webhookEventId, 'sending');
+  assert.equal(uncertain.sends.filter(send => send.deliveryId === interruptedRecord.deliveryId).length, 1);
+  const expiry = await fixture('expire-delivery', { method: 'POST' });
+  assert.equal(expiry.status, 200);
+  const { alarm: recoveryAlarm, originalAlarm, sending } = await expiry.json();
+  assert.ok(Number.isSafeInteger(originalAlarm) && originalAlarm > recoveryAlarm, 'the original production alarm must still be scheduled');
+  assert.deepEqual(sending, [{ deliveryId: interruptedRecord.deliveryId, leaseUntil: originalAlarm }]);
+  await stop();
+  assert.ok(Date.now() < recoveryAlarm, 'restart must occur before the delivery recovery alarm');
+  await start('test.capnp', deliveryState);
+  await waitForAlarms(1);
+  const recoveredDelivery = await deliveryProbe();
+  assert.equal(delivery(recoveredDelivery, lostReceipt.webhookEventId, 'unknown').deliveryId, interruptedRecord.deliveryId);
+  assert.deepEqual(recoveredDelivery.sends, uncertain.sends);
+  console.log('PASS receipt write failure recovers on a persisted alarm after restart without resending');
+
+  await setTransport('disabled');
+  const deferred = event('expired-lease-without-model');
+  const wake = completedAlarms() + 1;
+  await checkStatus(signed(packet(deferred)), 200);
+  await checkStatus(fixture('expired-work', { method: 'POST', body: JSON.stringify(deferred.webhookEventId) }), 204);
+  await waitForAlarms(wake);
+  const waiting = await probe();
+  assert.deepEqual(waiting.rows.find(row => row.webhookEventId === deferred.webhookEventId),
+    { webhookEventId: deferred.webhookEventId, completedAt: null });
+  assert.ok(!waiting.drafts.some(row => row.webhookEventId === deferred.webhookEventId));
+  const untilRetry = waiting.alarm - Date.now();
+  assert.ok(untilRetry >= 25_000 && untilRetry <= 31_000, `expected a model-wait alarm about 30 seconds ahead, got ${untilRetry} ms`);
+  console.log('PASS expired work waits on a future alarm when its model is unavailable');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);
