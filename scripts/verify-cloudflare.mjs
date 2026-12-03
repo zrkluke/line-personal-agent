@@ -18,13 +18,26 @@ const parent = await realpath(tmpdir());
 const sandbox = await mkdtemp(path.join(parent, 'line-worker-verify-'));
 const state = path.join(sandbox, 'state');
 const prodState = path.join(sandbox, 'prod-state');
-const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret', user: 'test-user' };
+const legacyState = path.join(sandbox, 'legacy-state');
+const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
+  user: 'test-user', otherUser: 'test-other-user' };
 let runtime;
 
 function event(id, text = '本機測試 📝') {
   return { webhookEventId: id, type: 'message', timestamp: 1000, mode: 'active',
     source: { type: 'user', userId: synthetic.user }, message: { type: 'text', id: `message-${id}`, text },
     deliveryContext: { isRedelivery: false }, replyToken: 'ignored-local-token' };
+}
+
+function postback(id, data, userId = synthetic.user) {
+  return { ...event(id), type: 'postback', source: { type: 'user', userId }, message: undefined,
+    postback: { data } };
+}
+
+function legacyText(id) {
+  const { webhookEventId, timestamp, message } = event(id);
+  return { destination: synthetic.destination, providerId: synthetic.provider, userId: synthetic.user,
+    actorId: 'fixture-actor', webhookEventId, timestamp, messageId: message.id, text: message.text };
 }
 
 function packet(...events) {
@@ -88,9 +101,46 @@ async function probe() {
   return response.json();
 }
 
+function completedAlarms() {
+  return runtime.diagnostics.match(/TEST_ALARM_COMPLETED/g)?.length ?? 0;
+}
+
+async function waitForAlarms(count, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && completedAlarms() < count) await sleep(50);
+  assert.ok(completedAlarms() >= count, `expected ${count} completed alarms: ${runtime.diagnostics}`);
+}
+
+async function submitAndDrain(...events) {
+  const next = completedAlarms() + 1;
+  await checkStatus(signed(packet(...events)), 200);
+  await waitForAlarms(next);
+  const inbox = await probe();
+  assert.equal(inbox.alarm, null);
+  for (const event of events) {
+    const row = inbox.rows.find(row => row.webhookEventId === event.webhookEventId);
+    assert.ok(Number.isSafeInteger(row?.completedAt), `missing completion for ${event.webhookEventId}`);
+  }
+  return inbox;
+}
+
+function draft(inbox, eventId) {
+  const row = inbox.drafts.find(row => row.webhookEventId === eventId);
+  assert.equal(row?.attempts, 1, `expected a saved first-attempt draft for ${eventId}`);
+  return row.reply;
+}
+
+function button(reply, label) {
+  assert.equal(reply.button?.type, 'postback');
+  assert.equal(reply.button.label, label);
+  assert.match(reply.button.data, /^case-action:v1:[a-f0-9]{32}$/);
+  return reply.button.data;
+}
+
 try {
-  await Promise.all([mkdir(state), mkdir(prodState)]);
-  const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024' };
+  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState)]);
+  const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
+    external: ['node:*'] };
   await Promise.all([
     build({ ...bundleOptions, entryPoints: ['examples/cloudflare-test-worker.ts'], outfile: path.join(sandbox, 'bundle.mjs') }),
     build({ ...bundleOptions, entryPoints: [wrangler.main], outfile: path.join(sandbox, 'production.mjs') }),
@@ -102,9 +152,12 @@ const config :Workerd.Config = (
     (name = "worker", worker = (
       modules = [(name = "worker.mjs", esModule = embed "bundle.mjs")],
       compatibilityDate = ${JSON.stringify(wrangler.compatibility_date)},
+      compatibilityFlags = ${JSON.stringify(wrangler.compatibility_flags)},
       bindings = [(name = "LINE_INBOX", durableObjectNamespace = "${binding.class_name}"),
         ${stringBinding('LINE_DESTINATION', synthetic.destination)}, ${stringBinding('LINE_PROVIDER_ID', synthetic.provider)},
-        ${stringBinding('LINE_CHANNEL_SECRET', synthetic.secret)}, ${stringBinding('LINE_ACTORS', JSON.stringify({ [synthetic.user]: 'fixture-actor' }))}],
+        ${stringBinding('LINE_CHANNEL_SECRET', synthetic.secret)}, ${stringBinding('LINE_ACTORS', JSON.stringify({
+          [synthetic.user]: 'fixture-actor', [synthetic.otherUser]: 'fixture-other-actor',
+        }))}],
       durableObjectNamespaces = [(className = "${binding.class_name}", uniqueKey = "line-worker-verify", enableSql = true)],
       durableObjectStorage = (localDisk = "state"), globalOutbound = "blocked",
     )),
@@ -121,8 +174,11 @@ const config :Workerd.Config = (
   await writeFile(path.join(sandbox, 'production.capnp'), config.replace('embed "bundle.mjs"', 'embed "production.mjs"'));
   await start('production.capnp', prodState);
   await checkStatus(fetch(runtime.origin + '/__verify-inbox'), 404);
+  await checkStatus(fetch(runtime.origin + '/__verify-legacy-inbox', { method: 'POST' }), 404);
+  await checkStatus(fetch(runtime.origin + '/__verify-source-version', { method: 'POST' }), 404);
   await checkStatus(fetch(runtime.origin + '/__verify-egress'), 404);
   await checkStatus(signed(packet(event('production-entry-only'))), 200);
+  await sleep(3_000);
   await stop();
   console.log('PASS the Wrangler entrypoint accepts signed events and excludes test endpoints');
 
@@ -143,12 +199,11 @@ const config :Workerd.Config = (
   await checkStatus(signed(exactly + ' ', { chunked: true }), 413);
   await checkStatus(signed(packet({ ...event('group'), source: { type: 'group', userId: synthetic.user } },
     { ...event('unknown-user'), source: { type: 'user', userId: 'outside-list' } })), 200);
-  assert.deepEqual(await probe(), { rows: [], alarm: null });
+  assert.deepEqual(await probe(), { rows: [], drafts: [], proposals: 0, operations: [], alarm: null });
   console.log('PASS Web Crypto signature, raw byte limit, whitelist, and private routes');
 
   const original = event('original');
-  const clicks = { ...original, type: 'postback', webhookEventId: 'click', message: undefined,
-    postback: { data: 'case-action:v1:' + 'a'.repeat(32) } };
+  const clicks = postback('click', 'case-action:v1:' + 'a'.repeat(32));
   await checkStatus(signed(packet(original, clicks)), 200);
   const initial = await probe();
   assert.ok(initial.alarm > Date.now());
@@ -166,17 +221,98 @@ const config :Workerd.Config = (
   await stop();
   assert.ok(Date.now() < queued.alarm, 'restart must occur before the first wake');
   await start();
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && (runtime.diagnostics.match(/TEST_ALARM_COMPLETED/g)?.length ?? 0) < 2) await sleep(50);
-  assert.ok((runtime.diagnostics.match(/TEST_ALARM_COMPLETED/g)?.length ?? 0) >= 2,
-    `two alarms should complete after restart without probing the object: ${runtime.diagnostics}`);
+  await waitForAlarms(2);
   const completed = await probe();
   assert.equal(completed.rows.length, 32);
   assert.ok(completed.rows.every(row => Number.isSafeInteger(row.completedAt)));
   assert.equal(completed.alarm, null);
+  assert.equal(completed.drafts.length, 32);
+  for (const message of [original, ...extra]) assert.equal(draft(completed, message.webhookEventId).kind, 'ask');
+  assert.deepEqual(draft(completed, clicks.webhookEventId), { kind: 'unfinished' });
   await checkStatus(signed(packet(original, clicks, ...extra)), 200);
   assert.deepEqual(await probe(), completed);
   console.log('PASS Durable Object restarts, drains two alarm batches before the first request, and does not reprocess finished events');
+
+  const requested = await submitAndDrain(event('read', '讀取 source-a'), event('archive', '歸檔 source-a 到 case-a'),
+    event('stale-archive', '歸檔 source-a 到 case-a，稍後選案'));
+  assert.deepEqual(draft(requested, 'read'), { kind: 'answer',
+    source: { sourceId: 'source-a', caseId: 'case-a', version: 1, excerpt: '合成來源摘錄' } });
+  const archive = draft(requested, 'archive');
+  assert.equal(archive.kind, 'ask');
+  assert.deepEqual(archive.archiveCandidate, { caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1 });
+  const select = button(archive, '選擇此案件與來源');
+  const staleSelect = button(draft(requested, 'stale-archive'), '選擇此案件與來源');
+  assert.notEqual(staleSelect, select);
+  assert.equal(requested.proposals, 0);
+  assert.deepEqual(requested.operations, []);
+  console.log('PASS signed source read and archive verification save an answer and a case selection draft');
+
+  const selected = await submitAndDrain(postback('other-select', select, synthetic.otherUser), postback('select', select));
+  assert.deepEqual(draft(selected, 'other-select'), { kind: 'unfinished' });
+  const pending = draft(selected, 'select');
+  assert.equal(pending.kind, 'pending');
+  const { actorId, caseId, sourceId, sourceVersion, destination } = pending.proposal;
+  assert.deepEqual({ actorId, caseId, sourceId, sourceVersion, destination },
+    { actorId: 'fixture-actor', caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1, destination: 'fixture-folder-a' });
+  const approve = button(pending, '批准歸檔');
+  assert.notEqual(approve, select);
+  assert.equal(selected.proposals, 1);
+  assert.deepEqual(selected.operations, []);
+  console.log('PASS the scoped selection creates one proposal and saves an approval draft');
+
+  const approval = postback('approve', approve);
+  const approved = await submitAndDrain(postback('other-approve', approve, synthetic.otherUser), approval,
+    postback('approve-again', approve));
+  assert.deepEqual(draft(approved, 'other-approve'), { kind: 'unfinished' });
+  const recorded = draft(approved, 'approve');
+  assert.equal(recorded.kind, 'recorded');
+  assert.equal(recorded.operation.state, 'prepared');
+  assert.deepEqual(draft(approved, 'approve-again'), recorded);
+  assert.equal(approved.proposals, 1);
+  assert.deepEqual(approved.operations, [recorded.operation]);
+  await checkStatus(signed(packet({ ...approval, deliveryContext: { isRedelivery: true } })), 200);
+  assert.deepEqual(await probe(), approved);
+  console.log('PASS the scoped approval records one prepared operation across repeated clicks and webhook redelivery');
+
+  await checkStatus(fetch(runtime.origin + '/__verify-source-version', { method: 'POST' }), 204);
+  const stale = await submitAndDrain(postback('stale-select', staleSelect));
+  assert.deepEqual(draft(stale, 'stale-select'), { kind: 'unfinished' });
+  assert.equal(stale.proposals, 1);
+  assert.deepEqual(stale.operations, approved.operations);
+  console.log('PASS a selection for an outdated source version cannot create a proposal');
+  await stop();
+
+  await start('test.capnp', legacyState);
+  const legacyPending = legacyText('legacy-pending');
+  const legacyCompleted = legacyText('legacy-completed');
+  const seeded = await fetch(runtime.origin + '/__verify-legacy-inbox', { method: 'POST',
+    body: JSON.stringify([legacyPending, legacyCompleted]), signal: AbortSignal.timeout(5000) });
+  assert.equal(seeded.status, 200);
+  const { alarm } = await seeded.json();
+  await stop();
+  assert.ok(Date.now() < alarm, 'legacy fixture must restart before its stored alarm');
+  await start('test.capnp', legacyState);
+  await waitForAlarms(1);
+  const legacy = await probe();
+  assert.deepEqual(legacy.rows.map(row => row.webhookEventId), ['legacy-pending', 'legacy-completed']);
+  assert.ok(Number.isSafeInteger(legacy.rows[0].completedAt) && legacy.rows[0].completedAt >= alarm);
+  assert.equal(legacy.rows[1].completedAt, legacyCompleted.timestamp);
+  assert.equal(legacy.drafts.length, 1);
+  assert.equal(draft(legacy, legacyPending.webhookEventId).kind, 'ask');
+  assert.equal(legacy.alarm, null);
+  console.log('PASS a persisted alarm recovers a legacy pending event and preserves a legacy completed event');
+  await stop();
+
+  await start('test.capnp', prodState);
+  await waitForAlarms(1, 35_000);
+  const recovered = await probe();
+  assert.equal(recovered.rows.length, 1);
+  assert.equal(recovered.rows[0].webhookEventId, 'production-entry-only');
+  assert.ok(Number.isSafeInteger(recovered.rows[0].completedAt));
+  assert.equal(recovered.drafts.length, 1);
+  assert.equal(draft(recovered, 'production-entry-only').kind, 'ask');
+  assert.equal(recovered.alarm, null);
+  console.log('PASS work deferred without a model resumes on its alarm when a model becomes available');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

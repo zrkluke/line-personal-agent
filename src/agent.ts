@@ -3,7 +3,7 @@ import {
   type OnLanguageModelCallEndCallback, type StepResult, type ToolSet,
 } from 'ai';
 import { z } from 'zod';
-import { CaseService } from './case-service.js';
+import type { CaseLedger } from './case-ledger.js';
 import {
   caseId, Rejected, request, sourceId, version, type Ask, type Operation, type Proposal, type Source,
   type SourceId,
@@ -50,11 +50,11 @@ type Assessment =
 type ArchiveState =
   | { kind: 'unchecked' }
   | { kind: 'selection-required'; observed: Source }
-  | { kind: 'case-mismatch'; observed: Source; mismatch: Extract<ReturnType<CaseService['checkArchiveTarget']>, { kind: 'case-mismatch' }> }
+  | { kind: 'case-mismatch'; observed: Source; mismatch: Extract<ReturnType<CaseLedger['checkArchiveTarget']>, { kind: 'case-mismatch' }> }
   | { kind: 'changed-selection' };
 
 export async function assess(
-  service: CaseService,
+  service: CaseLedger,
   input: z.input<typeof request>,
   model: Exclude<LanguageModel, string>,
 ): Promise<Assessment & { trace: string[] }> {

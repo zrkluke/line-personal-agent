@@ -1,6 +1,6 @@
 # Cloudflare Workers 本機測試版
 
-這個測試版驗證 Workers 接收 LINE 事件，交給 SQLite Durable Object 保存，再由 alarm 取出待辦。Alarm 只寫入合成完成時間。案件查詢、選案與批准、模型呼叫和 LINE 交付仍在本機 Node.js 原型，尚待轉接。
+這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存待送回覆。Node.js 和 Workers 共用案件、按鈕及批准規則。模型與案件資料由本機測試入口注入，正式入口仍待配置模型和案件資料。實際 LINE 傳送與外部歸檔未接入 Workers。
 
 ## 重跑驗證
 
@@ -23,8 +23,11 @@ npm run test:cloudflare -- C:/path/to/workerd.exe
 - 正式入口接受簽章事件，測試觀察路由只存在測試入口。
 - 用 Web Crypto 核對原始位元組。缺少或重複簽章、錯誤帳號與超過 64 KiB 的串流各有固定回應。
 - 沿用 Node.js 入口的白名單及事件解析。相同事件重送只保存一次，文字和按鈕共用事件鍵。任一事件衝突就整批回滾，既有 alarm 時間保留。
-- 重開 workerd 後，在第一次向 Durable Object 查詢前，兩次自然 alarm 已處理 32 筆事件。再次送入相同事件，完成時間不變。
+- 重開 workerd 後，在第一次向 Durable Object 查詢前，兩次自然 alarm 已處理 32 筆事件並保存草稿。再次送入相同事件，完成時間不變。
+- 透過同一個 Agent 循環讀取來源、核對案件並保存選案按鈕。使用者選案後才建立待批准提案，獨立批准後才入列歸檔工作。完成答覆、補問與操作狀態都保存為待送草稿。
+- 跨帳號使用按鈕會被拒絕，來源改版後不能用舊選案建立提案。重複點批准及 webhook 重送均只有一筆歸檔工作。
+- 用舊版資料庫狀態重啟後，未完成事件會產生草稿，已完成事件保留原紀錄。缺少模型時保存的文字，在切換成本機模型後會由既有 alarm 自行處理。
 
-接收事件和排定 alarm 使用同一筆儲存交易。Alarm 每次最多更新 25 筆。還有待辦才排下一輪。詳細語意見 Cloudflare 文件。[SQLite 交易](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#transaction) · [Alarms](https://developers.cloudflare.com/durable-objects/api/alarms/)
+接收事件和排定 alarm 使用同一筆儲存交易。每個 Durable Object 依入列順序處理，領取時排定租約到期的恢復時間。模型呼叫在交易外執行。工作者必須持有有效租約才能保存案件異動、按鈕與回覆。草稿和事件完成狀態同交易提交。升級時只替尚未完成的舊收件補上工作。隊首需要模型時，若模型尚未配置，會保留待辦並延後喚醒。[SQLite 交易](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#transaction) · [Alarms](https://developers.cloudflare.com/durable-objects/api/alarms/)
 
 `wrangler.jsonc` 已定義 Worker 入口與 SQLite 類別，預設關閉公開 `workers.dev` 及預覽網址。本輪只執行本機 workerd。Cloudflare 帳號上的綁定、CPU、免費用量和實際 LINE 連線須另行驗證。

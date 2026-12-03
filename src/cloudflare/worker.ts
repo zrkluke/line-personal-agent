@@ -1,32 +1,19 @@
-import { z } from 'zod';
-import { maxBodyBytes, parseEvents, webhookConfig } from '../line-events.js';
+import { maxBodyBytes, parseEvents } from '../line-events.js';
+import { readChannel, type WorkerEnv } from './config.js';
 
 export { LineInboxObject } from './line-inbox-object.js';
 
-export interface WorkerEnv {
-  LINE_DESTINATION: string;
-  LINE_PROVIDER_ID: string;
-  LINE_CHANNEL_SECRET: string;
-  LINE_ACTORS: string;
-  LINE_INBOX: {
-    idFromName(name: string): object;
-    get(id: object): { fetch(request: Request): Promise<Response> };
-  };
-}
+export type { WorkerEnv } from './config.js';
 
 const encoder = new TextEncoder();
-const mappings = z.record(z.string(), z.string());
-type LineConfig = z.output<typeof webhookConfig>;
+type LineConfig = ReturnType<typeof readChannel>;
 const settings = new WeakMap<WorkerEnv, Promise<{ config: LineConfig; key: CryptoKey }>>();
 
 function loadSettings(env: WorkerEnv) {
   const previous = settings.get(env);
   if (previous) return previous;
   const loading = (async () => {
-    const config = webhookConfig.parse({
-      destination: env.LINE_DESTINATION, providerId: env.LINE_PROVIDER_ID, channelSecret: env.LINE_CHANNEL_SECRET,
-      actorsByLineUserId: new Map(Object.entries(mappings.parse(JSON.parse(env.LINE_ACTORS)))),
-    });
+    const config = readChannel(env);
     const key = await crypto.subtle.importKey('raw', encoder.encode(config.channelSecret),
       { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
     return { config, key };

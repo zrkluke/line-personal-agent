@@ -1,8 +1,4 @@
 export const schema = `
-  PRAGMA foreign_keys = ON;
-  PRAGMA busy_timeout = 5000;
-  PRAGMA journal_mode = WAL;
-
   CREATE TABLE IF NOT EXISTS cases (
     caseId TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL
   ) STRICT;

@@ -1,0 +1,22 @@
+import { z } from 'zod';
+import { webhookConfig } from '../line-events.js';
+
+export interface WorkerEnv {
+  LINE_DESTINATION: string;
+  LINE_PROVIDER_ID: string;
+  LINE_CHANNEL_SECRET: string;
+  LINE_ACTORS: string;
+  LINE_INBOX: {
+    idFromName(name: string): object;
+    get(id: object): { fetch(request: Request): Promise<Response> };
+  };
+}
+
+const mappings = z.record(z.string(), z.string());
+
+export function readChannel(env: WorkerEnv) {
+  return webhookConfig.parse({
+    destination: env.LINE_DESTINATION, providerId: env.LINE_PROVIDER_ID, channelSecret: env.LINE_CHANNEL_SECRET,
+    actorsByLineUserId: new Map(Object.entries(mappings.parse(JSON.parse(env.LINE_ACTORS)))),
+  });
+}
