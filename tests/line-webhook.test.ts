@@ -7,6 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import { check, find, read, script, seed } from '../examples/synthetic.js';
+import { CaseService } from '../src/case-service.js';
+import { Rejected } from '../src/domain.js';
+import { LineCaseActions } from '../src/line-case-actions.js';
 import { LineInbox } from '../src/line-inbox.js';
 import { createLineWebhookHandler } from '../src/line-webhook.js';
 
@@ -32,6 +36,14 @@ function textEvent(webhookEventId = 'event-1', text = '  合成訊息 📝\n第�
 
 function packet(...events: unknown[]): string {
   return JSON.stringify({ destination: config.destination, events });
+}
+
+function postbackEvent(webhookEventId: string, data: string, userId = 'synthetic-user') {
+  return {
+    type: 'postback', mode: 'active', webhookEventId, timestamp: 1_765_000_000_001,
+    source: { type: 'user', userId }, postback: { data }, replyToken: 'synthetic-reply-token',
+    deliveryContext: { isRedelivery: false },
+  };
 }
 
 function memoryDb(t: TestContext): DatabaseSync {
@@ -257,6 +269,147 @@ test('LINE webhook rejects changed duplicate data and rolls back the whole batch
   const differentBot = await start(t, db, { destination: 'other-bot' });
   assert.equal((await differentBot(JSON.stringify({ destination: 'other-bot', events: [original] }))).status, 200);
   assert.equal(savedEvents(db).length, 2);
+});
+
+test('LINE 按鈕與文字共用事件去重，跨種類或內容衝突時回滾整批', async t => {
+  const db = memoryDb(t);
+  const send = await start(t, db);
+  const inbox = new LineInbox(db);
+  const data = 'case-action:v1:' + 'a'.repeat(32);
+  const click = postbackEvent('click', data);
+  const key = { destination: config.destination, webhookEventId: click.webhookEventId };
+  const ignored = [postbackEvent('foreign', 'rich-menu'), postbackEvent('outsider', data, 'outsider'),
+    { ...click, source: { type: 'group', userId: 'synthetic-user' } }, { ...click, mode: 'standby' }];
+  assert.equal((await send(packet(...ignored))).status, 200);
+  assert.equal(inbox.postback(key), undefined);
+  assert.equal((await send(packet(textEvent('before-bad'), postbackEvent('bad', 'case-action:v1:invalid')))).status, 400);
+  assert.deepEqual(savedEvents(db), []);
+  assert.equal((await send(packet(click), { signature: null })).status, 401);
+  assert.equal((await send(packet({ ...click, actorId: 'lawyer-b' }))).status, 200);
+  assert.deepEqual({ ...inbox.postback(key) }, { ...key, providerId: config.providerId, userId: 'synthetic-user',
+    actorId: 'lawyer-a', data, timestamp: click.timestamp });
+  assert.equal((await send(packet({ ...click, replyToken: 'other', deliveryContext: { isRedelivery: true } }))).status, 200);
+  assert.equal((await send(packet(textEvent('rolled-back'), textEvent('click')))).status, 409);
+  assert.equal((await send(packet(textEvent('rolled-back'), postbackEvent('click', 'case-action:v1:' + 'b'.repeat(32))))).status, 409);
+  assert.equal((await send(packet(textEvent('mixed-id'), postbackEvent('mixed-id', data)))).status, 409);
+  assert.deepEqual(savedEvents(db), []);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM line_postbacks').get()?.n, 1);
+});
+
+test('已驗簽 LINE 按鈕重啟後仍能選案及批准，換事件重送也只處理一次', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'line-case-action-test-'));
+  const file = join(directory, 'line.sqlite');
+  const dbs: DatabaseSync[] = [];
+  t.after(() => {
+    for (const db of dbs) if (db.isOpen) db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const channel = { ...config, actorsByLineUserId: new Map([
+    ...config.actorsByLineUserId, ['another-line-account', 'lawyer-a'],
+  ]) };
+  const now = 1_765_000_000_003;
+  function open(clock = now) {
+    const db = new DatabaseSync(file);
+    dbs.push(db);
+    return { db, actions: new LineCaseActions(db, channel, () => clock) };
+  }
+  const key = (webhookEventId: string) => ({ destination: config.destination, webhookEventId });
+  const first = open();
+  seed(first.db);
+  const sendFirst = await start(t, first.db, channel);
+  assert.equal((await sendFirst(packet(textEvent('root', '請建議將 source-a 收進 case-a')))).status, 200);
+  const ask = await first.actions.processText(key('root'), script(find(), read(), check()));
+  assert.ok(ask.kind === 'ask' && 'button' in ask);
+  assert.match(ask.question, /case-a.*source-a/);
+  assert.deepEqual(await first.actions.processText(key('root'), script()), { ...ask, trace: [] });
+  for (const [id, user] of [['choose', 'synthetic-user'], ['forwarded', 'synthetic-user-b'],
+    ['other-line-account', 'another-line-account']] as const) {
+    assert.equal((await sendFirst(packet(postbackEvent(id, ask.button.data, user)))).status, 200);
+  }
+  assert.equal(first.db.prepare('SELECT count(*) AS n FROM proposals').get()?.n, 0);
+  first.db.close();
+
+  const second = open();
+  assert.throws(() => second.actions.processPostback(key('forwarded')), Rejected);
+  assert.throws(() => second.actions.processPostback(key('other-line-account')), Rejected);
+  const revoked = new LineCaseActions(second.db, { ...config, actorsByLineUserId: new Map() }, () => now);
+  assert.throws(() => revoked.processPostback(key('choose')), Rejected);
+  second.db.exec(`CREATE TEMP TRIGGER fail_button BEFORE INSERT ON line_case_actions
+    BEGIN SELECT RAISE(ABORT, 'simulated button storage failure'); END`);
+  assert.throws(() => second.actions.processPostback(key('choose')), /simulated button storage failure/);
+  assert.equal(second.db.prepare('SELECT count(*) AS n FROM proposals').get()?.n, 1);
+  assert.equal(second.db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+  second.db.close();
+
+  const afterFailure = open();
+  const fromText = await afterFailure.actions.processText(key('root'), script());
+  assert.ok(fromText.kind === 'pending' && 'button' in fromText);
+  const chosen = afterFailure.actions.processPostback(key('choose'));
+  assert.ok(chosen.kind === 'pending');
+  assert.deepEqual(fromText, { ...chosen, trace: [] });
+  assert.equal(chosen.proposal.caseId, 'case-a');
+  assert.notEqual(chosen.button.data, ask.button.data);
+  assert.equal(afterFailure.db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+  const sendSecond = await start(t, afterFailure.db);
+  assert.equal((await sendSecond(packet(postbackEvent('choose-again', ask.button.data)))).status, 200);
+  assert.deepEqual(afterFailure.actions.processPostback(key('choose-again')), chosen);
+  const click = postbackEvent('approve', chosen.button.data);
+  assert.equal((await sendSecond(packet(click))).status, 200);
+  afterFailure.db.close();
+
+  const third = open();
+  const sendThird = await start(t, third.db);
+  assert.equal((await sendThird(packet({ ...click, deliveryContext: { isRedelivery: true } },
+    postbackEvent('approve-again', chosen.button.data)))).status, 200);
+  const approved = third.actions.processPostback(key('approve'));
+  assert.equal(approved.kind, 'recorded');
+  assert.equal(approved.operation.state, 'prepared');
+  const cases = new CaseService(third.db, () => now);
+  let runs = 0;
+  const dispatch = () => cases.dispatch(approved.operation.operationKey, async () => {
+    runs++;
+    return { state: 'succeeded', receipt: 'synthetic-drive' };
+  });
+  const completed = await dispatch();
+  assert.equal(completed.state, 'succeeded');
+  assert.deepEqual(await dispatch(), completed);
+  assert.equal(runs, 1);
+  assert.deepEqual(third.actions.processPostback(key('approve-again')), { kind: 'recorded', operation: completed });
+  assert.equal(third.db.prepare('SELECT count(*) AS n FROM proposals').get()?.n, 1);
+  assert.equal(third.db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 1);
+  third.db.close();
+
+  const fourth = open(chosen.proposal.expiresAt);
+  assert.deepEqual(fourth.actions.processPostback(key('approve')), { kind: 'recorded', operation: completed });
+  fourth.db.close();
+});
+
+test('過期的批准、未發出的按鈕及改版後的選案不能建立操作', async t => {
+  const db = memoryDb(t);
+  let clock = 1_765_000_000_003;
+  const actions = new LineCaseActions(db, config, () => clock);
+  seed(db);
+  const send = await start(t, db);
+  const key = (webhookEventId: string) => ({ destination: config.destination, webhookEventId });
+  assert.equal((await send(packet(textEvent('root-a'), textEvent('root-b'),
+    postbackEvent('unknown', 'case-action:v1:' + '0'.repeat(32))))).status, 200);
+  assert.throws(() => actions.processPostback(key('unknown')), Rejected);
+  const askA = await actions.processText(key('root-a'), script(read(), check()));
+  const askB = await actions.processText(key('root-b'), script(read(), check()));
+  assert.ok(askA.kind === 'ask' && 'button' in askA);
+  assert.ok(askB.kind === 'ask' && 'button' in askB);
+  assert.equal((await send(packet(postbackEvent('pick-a', askA.button.data), postbackEvent('pick-b', askB.button.data)))).status, 200);
+  const chosen = actions.processPostback(key('pick-a'));
+  assert.equal(chosen.kind, 'pending');
+  assert.equal((await send(packet(postbackEvent('late', chosen.button.data)))).status, 200);
+  clock = chosen.proposal.expiresAt;
+  assert.throws(() => actions.processPostback(key('late')), /過期/);
+  clock--;
+  db.exec("UPDATE sources SET version = 2 WHERE sourceId = 'source-a'");
+  assert.throws(() => actions.processPostback(key('pick-b')), /版本不符/);
+  assert.throws(() => actions.processPostback(key('late')), /過期/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM proposals').get()?.n, 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
 });
 
 test('LINE webhook reports storage failures with a fixed code and retries the entire batch', async t => {

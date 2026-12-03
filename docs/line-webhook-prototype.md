@@ -1,6 +1,6 @@
 # LINE 本機收件原型
 
-這個原型驗證「可信地接收並保存事件」。尚未連上 LINE 真實帳號，也不會呼叫 Agent、回覆訊息或歸檔。
+這個原型用本機 HTTP、SQLite 和模擬模型驗證 LINE 文字、選案與批准。自動背景執行、LINE 訊息傳送、真實 Drive 及雲端環境仍待整合。
 
 ## 本機示範
 
@@ -16,17 +16,25 @@ npm run demo:line-webhook
 
 `POST /webhook` 採用本機原型設定的 64 KiB 上限，再以 Channel Secret 計算 HMAC-SHA256，核對唯一的 `x-line-signature`。驗簽前不重新序列化 JSON，通過後才解析事件與核對 `destination`。原始內容與 HMAC 驗簽方式依據 [LINE 簽章驗證文件](https://developers.line.biz/en/docs/messaging-api/verify-webhook-signature/)。
 
-入口設定固定 Provider、官方帳號及 LINE user ID 到內部操作者的白名單。操作者不能由訊息內容或事件額外欄位指定。只接受白名單使用者的 active 私訊文字；群組、room、非白名單、standby 與未支援事件不交給後續工作。
+入口設定固定 Provider、官方帳號及 LINE user ID 到內部操作者的白名單。操作者不能由訊息內容或事件額外欄位指定。只接受白名單使用者的 active 私訊文字及本助理的按鈕事件。其餘事件不交給後續工作。[LINE postback action](https://developers.line.biz/en/docs/messaging-api/actions/#postback-action)
 
 合法但不支援的事件可以與合法文字事件同批到達；前者略過，後者仍保存。已識別為接收候選但結構不完整的事件拒絕整批。空的 `events` 驗證請求仍需通過簽章與收件帳號檢查。
 
 ## 保存與重送
 
-`line_inbox` 與既有案件表分開，整批在同一個 SQLite 交易保存成功後才回 200。主鍵包含收件帳號與 webhook 事件 ID。相同事件重送不新增資料；相同 ID 若內容或操作者映射不同，回滾整批並回 409，不覆寫原資料。
+文字及按鈕使用不同資料表，在同一個 SQLite 交易核對跨表事件 ID 並保存整批。寫入成功才回 200。相同收件帳號與事件 ID 重送不新增資料。事件類型、內容或操作者映射有衝突時，回滾整批並回 409。
 
-比較的是 Provider、發送者、內部操作者、message ID、文字與事件時間。沒有保存或比較 reply token、重送旗標及原始 JSON。LINE 建議用 `webhookEventId` 辨識重送；本機驗證不代表 LINE 一定會重新送達事件。[LINE 接收與重送說明](https://developers.line.biz/en/docs/messaging-api/receiving-messages/)
+比較 Provider、發送者、內部操作者、事件時間，以及文字事件的 message ID 和文字，或按鈕事件的識別碼。reply token、重送旗標及原始 JSON 均略過。[LINE 接收與重送說明](https://developers.line.biz/en/docs/messaging-api/receiving-messages/)
 
-文字不截斷，受整體 64 KiB 限制。這是本機原型上限，不宣稱能接收所有合法 LINE 批次。SQLite 無法完整往返的 NUL 與未配對代理字元會在邊界拒絕；中文、換行與 emoji 保留。保存的事件尚未轉成 Agent 請求，既有 Agent 的 2000 字限制維持不變。
+文字不截斷，受整體 64 KiB 限制。SQLite 無法完整往返的 NUL 與未配對代理字元會在邊界拒絕。中文、換行與 emoji 保留。超過 Agent 2000 字上限的文字仍可保存，進入 Agent 時會回傳未完成。
+
+## 本機選案與批准
+
+本機處理器從已驗簽、已保存的事件重新讀取帳號與操作者。模型核對來源與案件後，處理器為已保存的候選建立選案按鈕。LINE 點擊只帶伺服器生成的識別碼。案件、來源版本、提案版本及動作由資料庫記錄決定。
+
+選案按鈕建立提案與另一枚批准按鈕。批准才會建立可派送的操作。同一按鈕即使以不同 webhook 事件 ID 重送，仍使用同一筆領域事件。每次處理會重新核對 LINE 身分，由案件服務檢查版本、權限及期限。提案已提交但按鈕保存失敗時，可重跑原文字或選案事件取回原提案及同一批准按鈕。
+
+重跑完整 HTTP 與重啟測試可用 `node --import tsx --test tests/line-webhook.test.ts`。測試用合成簽章請求輸入文字、選案與批准，關閉重開 SQLite 後處理，再用模擬歸檔端驗證只執行一次。
 
 ## 失敗回應
 
@@ -45,6 +53,6 @@ npm run demo:line-webhook
 
 2026-12-02：型別檢查、179 項離線測試及三個本機示範通過。其中新增 9 項測試透過真實 localhost HTTP 與 SQLite 驗證原始簽章、重複標頭、空事件、大小限制、白名單、身分偽造、錯誤候選、重送、重開保存、整批衝突及保存失敗後重試。測試使用合成資料，未呼叫外部服務。
 
-這是本機入口準備，不是可直接啟用的 LINE 助理。後續仍須完成待收事件的處理與執行前重新授權、長文字處理、訊息收回與失效、回覆與批准流程、實際 HTTPS／LINE 驗證及免費部署評估。本輪不修改正式 webhook 設定。
+選案與批准測試按事件鍵叫用本機處理器。後續需加入自動領取待辦、保存待送回覆、派送前重驗、訊息收回及實際 HTTPS／LINE 驗證。
 
 繁中語意測試的未通過項目另見 [繁中口語案例驗證](zh-scenarios-verification.md)，不以入口測試取代模型驗收。

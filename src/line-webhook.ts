@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { isStorableText, lineTextEvent, type LineInbox, type LineTextEvent } from './line-inbox.js';
+import { isStorableText, lineActionPrefix, linePostbackEvent, lineTextEvent, type LineInbox, type LineInboxEvent } from './line-inbox.js';
 
 const maxBodyBytes = 64 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -68,13 +68,15 @@ const eventHeader = z.object({
   mode: z.unknown().optional(),
   source: z.unknown().optional(),
   message: z.unknown().optional(),
+  postback: z.unknown().optional(),
   webhookEventId: z.unknown().optional(),
   timestamp: z.unknown().optional(),
 });
 const sourceHeader = z.object({ type: tag, userId: z.unknown().optional() });
 const messageHeader = z.object({ type: tag, id: z.unknown().optional(), text: z.unknown().optional() });
+const postbackHeader = z.object({ data: z.string() });
 
-function parseEvents(body: Buffer, config: WebhookConfig): LineTextEvent[] | 'invalid_body' | 'wrong_destination' {
+function parseEvents(body: Buffer, config: WebhookConfig): LineInboxEvent[] | 'invalid_body' | 'wrong_destination' {
   let decoded: unknown;
   try {
     decoded = JSON.parse(utf8.decode(body));
@@ -85,11 +87,11 @@ function parseEvents(body: Buffer, config: WebhookConfig): LineTextEvent[] | 'in
   if (!packet.success) return 'invalid_body';
   if (packet.data.destination !== config.destination) return 'wrong_destination';
 
-  const events: LineTextEvent[] = [];
+  const events: LineInboxEvent[] = [];
   for (const raw of packet.data.events) {
     const event = eventHeader.safeParse(raw);
     if (!event.success) return 'invalid_body';
-    if (event.data.type !== 'message') continue;
+    if (event.data.type !== 'message' && event.data.type !== 'postback') continue;
 
     const mode = tag.safeParse(event.data.mode);
     if (!mode.success) return 'invalid_body';
@@ -104,20 +106,27 @@ function parseEvents(body: Buffer, config: WebhookConfig): LineTextEvent[] | 'in
     const actor = config.actorsByLineUserId.get(user.data);
     if (actor === undefined) continue;
 
-    const message = messageHeader.safeParse(event.data.message);
-    if (!message.success) return 'invalid_body';
-    if (message.data.type !== 'text') continue;
-
-    const normalized = lineTextEvent.safeParse({
+    const identity = {
       destination: config.destination,
       providerId: config.providerId,
       webhookEventId: event.data.webhookEventId,
       userId: user.data,
       actorId: actor,
-      messageId: message.data.id,
-      text: message.data.text,
       timestamp: event.data.timestamp,
-    });
+    };
+    if (event.data.type === 'postback') {
+      const postback = postbackHeader.safeParse(event.data.postback);
+      if (!postback.success) return 'invalid_body';
+      if (!postback.data.data.startsWith(lineActionPrefix)) continue;
+      const normalized = linePostbackEvent.safeParse({ ...identity, data: postback.data.data });
+      if (!normalized.success) return 'invalid_body';
+      events.push(normalized.data);
+      continue;
+    }
+    const message = messageHeader.safeParse(event.data.message);
+    if (!message.success) return 'invalid_body';
+    if (message.data.type !== 'text') continue;
+    const normalized = lineTextEvent.safeParse({ ...identity, messageId: message.data.id, text: message.data.text });
     if (!normalized.success) return 'invalid_body';
     events.push(normalized.data);
   }

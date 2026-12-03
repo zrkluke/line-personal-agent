@@ -53,7 +53,7 @@ flowchart TD
 
 ## 保存、重啟與重試
 
-Webhook 只有在事件與待辦保存成功後才回報受理。事件以 LINE destination 與 event ID 去重，比對不可變的業務欄位；同一 ID 的業務內容衝突必須拒絕。正常重送的 `deliveryContext.isRedelivery` 等傳輸欄位可以改變，不能用原始 JSON 相等判斷重複。[LINE 重送事件](https://developers.line.biz/en/docs/messaging-api/receiving-messages/#redelivered-webhooks)。既有入口只接文字，下一步要補 postback、文字長度界線與收回事件，不能直接宣稱完整 LINE 支援。
+正式 Webhook 只有在事件與待辦保存成功後才回報受理。事件以 LINE destination 與 event ID 去重，比對不可變的業務欄位。同一 ID 的業務內容衝突必須拒絕。正常重送會改變 `deliveryContext.isRedelivery`，因此比對保存的業務欄位。[LINE 重送事件](https://developers.line.biz/en/docs/messaging-api/receiving-messages/#redelivered-webhooks)
 
 背景工作使用持久狀態 `pending → running → completed / failed / unknown`，每次領取有 attempt ID 與租期。網路等待期間可能有其他事件進入；回寫必須核對仍持有該次領取資格。用此設計取代本機 PID，不能把程序存活檢查搬到雲端。[DO 並行規則](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/#avoid-race-conditions-with-non-storage-io)。
 
@@ -75,7 +75,9 @@ Webhook 只有在事件與待辦保存成功後才回報受理。事件以 LINE 
 
 既有工具循環、案件權限、來源版本、提案與補問接續可沿用。雲端轉接集中在儲存交易、持久工作與 Web Request 入口。`node:sqlite` 的相容模組不代表可用的 `DatabaseSync`；也不能因 Workers 支援部分 Node API 就原封不動部署本機程式。[Node 相容性](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)。
 
-目前 `checkArchiveTarget` 能檢查來源與傳入案件相符，無法單靠此檢查證明使用者指定該案件。這是待修正的正確性缺口。`#reads` 依本輪物件身分驗證讀取證據，首版讓 Agent 與案件服務位於同一 DO、同一回合；重啟後重新查證，不跨 RPC 傳遞物件當作權限證明。
+本機原型已可保存文字與按鈕事件。Agent 核對案件成功後保存選案候選，`selectArchive` 在使用者選擇後建立提案，獨立批准才會建立可派送的操作。事件目前以本機事件鍵叫用處理器，正式排程與交付待接。[LINE 本機原型](line-webhook-prototype.md)
+
+`#reads` 依本輪物件身分驗證讀取證據，首版讓 Agent 與案件服務位於同一 DO、同一回合。重啟後重新查證，避免跨 RPC 傳遞物件當作權限證明。
 
 下一單位先明定業務儲存操作：受理整批事件、領取到期待辦、提交指定 attempt 的結果、批准並建立操作、記錄交付及核對外部結果。不要建立通用的同步 SQLite 模擬層。回答、未完成結果與回覆交付也必須保存，不能只保存提案與歸檔結果。
 
