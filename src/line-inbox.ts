@@ -1,36 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { z } from 'zod';
-import { actorId } from './domain.js';
-
-export function isStorableText(value: string): boolean {
-  return value.isWellFormed() && !value.includes('\0');
-}
-
-const identifier = z.string().min(1).refine(isStorableText);
-
-const lineEvent = z.object({
-  destination: identifier.brand<'LineDestination'>(),
-  webhookEventId: identifier.brand<'LineWebhookEventId'>(),
-  providerId: identifier.brand<'LineProviderId'>(),
-  userId: identifier.brand<'LineUserId'>(),
-  actorId: actorId.refine(isStorableText),
-  timestamp: z.int().nonnegative(),
-});
-
-export const lineTextEvent = lineEvent.extend({
-  messageId: identifier.brand<'LineMessageId'>(),
-  text: z.string().min(1).refine(isStorableText),
-});
-
-export const lineActionPrefix = 'case-action:v1:';
-export const lineActionData = z.string().regex(/^case-action:v1:[0-9a-f]{32}$/);
-export const linePostbackEvent = lineEvent.extend({ data: lineActionData });
-
-export type LineTextEvent = z.infer<typeof lineTextEvent>;
-export type LinePostbackEvent = z.infer<typeof linePostbackEvent>;
-export type LineInboxEvent = LineTextEvent | LinePostbackEvent;
-export type LineEventKey = { destination: string; webhookEventId: string };
-export type LineEventKind = 'text' | 'postback';
+import { linePostbackEvent, lineTextEvent, type LineEventKey, type LineInboxEvent } from './line-events.js';
 
 export class LineInbox {
   private readonly insert: StatementSync;

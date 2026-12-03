@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { archiveSelection, eventId, operation, proposal, source } from './domain.js';
-import { lineActionData } from './line-inbox.js';
+import { lineActionData } from './line-events.js';
 
 const button = z.object({ type: z.literal('postback'), label: z.string(), data: lineActionData });
 export type LineButton = z.infer<typeof button>;

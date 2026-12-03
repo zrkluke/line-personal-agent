@@ -1,0 +1,13 @@
+{
+  "name": "line-personal-agent-test",
+  "main": "src/cloudflare/worker.ts",
+  "compatibility_date": "2026-04-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "LINE_INBOX", "class_name": "LineInboxObject" }]
+  },
+  "migrations": [
+    { "tag": "inbox-v1", "new_sqlite_classes": ["LineInboxObject"] }
+  ]
+}

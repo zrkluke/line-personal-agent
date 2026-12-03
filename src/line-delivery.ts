@@ -3,7 +3,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { Rejected } from './domain.js';
 import { LineCaseActions, type LineChannel } from './line-case-actions.js';
-import { isStorableText, LineInbox, type LineEventKey } from './line-inbox.js';
+import { isStorableText, type LineEventKey } from './line-events.js';
+import { LineInbox } from './line-inbox.js';
 import { replyDraft, type LineReplyMessage } from './line-reply.js';
 
 const deliveryCandidate = z.object({

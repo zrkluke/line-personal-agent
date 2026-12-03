@@ -75,7 +75,7 @@ flowchart TD
 
 既有工具循環、案件權限、來源版本、提案與補問接續可沿用。雲端轉接集中在儲存交易、持久工作與 Web Request 入口。`node:sqlite` 的相容模組不代表可用的 `DatabaseSync`；也不能因 Workers 支援部分 Node API 就原封不動部署本機程式。[Node 相容性](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)。
 
-本機原型已可保存文字與按鈕事件，背景領取工作並保存待送回覆。交付處理器送出前重驗權限，並記錄模擬傳送端的回執或待核對狀態。Agent 核對案件成功後保存選案候選，`selectArchive` 在使用者選擇後建立提案，獨立批准才會建立可派送的操作。Cloudflare 排程及真實 LINE 交付待接。[LINE 本機原型](line-webhook-prototype.md)
+本機 Node.js 原型已可保存文字與按鈕事件，背景領取工作並保存待送回覆。交付處理器送出前重驗權限，並記錄模擬傳送端的回執或待核對狀態。Cloudflare 本機入口已通過驗簽、交易和 alarm 驗證，目前處理到合成完成標記，下一步將案件循環和待送回覆轉接到 DO。[LINE 本機原型](line-webhook-prototype.md) · [Cloudflare 測試版](cloudflare-test-worker.md)
 
 `#reads` 依本輪物件身分驗證讀取證據，首版讓 Agent 與案件服務位於同一 DO、同一回合。重啟後重新查證，避免跨 RPC 傳遞物件當作權限證明。
 

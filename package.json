@@ -9,6 +9,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
+    "test:cloudflare": "node scripts/verify-cloudflare.mjs",
     "demo": "tsx examples/demo.ts",
     "demo:clarification": "tsx examples/clarification.ts",
     "demo:line-webhook": "tsx examples/line-webhook.ts",
@@ -22,6 +23,7 @@
   "devDependencies": {
     "@ai-sdk/provider": "4.0.39",
     "@types/node": "24.19.4",
+    "esbuild": "0.28.2",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
   }

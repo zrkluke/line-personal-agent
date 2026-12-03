@@ -1,0 +1,115 @@
+import { z } from 'zod';
+import { actorId } from './domain.js';
+
+export function isStorableText(value: string): boolean {
+  return value.isWellFormed() && !value.includes('\0');
+}
+
+const identifier = z.string().min(1).refine(isStorableText);
+
+const lineEvent = z.object({
+  destination: identifier.brand<'LineDestination'>(),
+  webhookEventId: identifier.brand<'LineWebhookEventId'>(),
+  providerId: identifier.brand<'LineProviderId'>(),
+  userId: identifier.brand<'LineUserId'>(),
+  actorId: actorId.refine(isStorableText),
+  timestamp: z.int().nonnegative(),
+});
+
+export const lineTextEvent = lineEvent.extend({
+  messageId: identifier.brand<'LineMessageId'>(),
+  text: z.string().min(1).refine(isStorableText),
+});
+
+export const lineActionPrefix = 'case-action:v1:';
+export const lineActionData = z.string().regex(/^case-action:v1:[0-9a-f]{32}$/);
+export const linePostbackEvent = lineEvent.extend({ data: lineActionData });
+
+export type LineTextEvent = z.infer<typeof lineTextEvent>;
+export type LinePostbackEvent = z.infer<typeof linePostbackEvent>;
+export type LineInboxEvent = LineTextEvent | LinePostbackEvent;
+export type LineEventKey = { destination: string; webhookEventId: string };
+export type LineEventKind = 'text' | 'postback';
+
+export const maxBodyBytes = 64 * 1024;
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const { destination, providerId, userId, actorId: actorSchema } = lineTextEvent.shape;
+export const webhookConfig = z.object({
+  destination,
+  providerId,
+  channelSecret: z.string().min(1).refine(isStorableText),
+  actorsByLineUserId: z.map(userId, actorSchema),
+});
+
+type WebhookConfig = z.infer<typeof webhookConfig>;
+const envelope = z.object({ destination, events: z.array(z.unknown()) });
+const tag = z.string().min(1);
+const eventHeader = z.object({
+  type: tag,
+  mode: z.unknown().optional(),
+  source: z.unknown().optional(),
+  message: z.unknown().optional(),
+  postback: z.unknown().optional(),
+  webhookEventId: z.unknown().optional(),
+  timestamp: z.unknown().optional(),
+});
+const sourceHeader = z.object({ type: tag, userId: z.unknown().optional() });
+const messageHeader = z.object({ type: tag, id: z.unknown().optional(), text: z.unknown().optional() });
+const postbackHeader = z.object({ data: z.string() });
+
+export function parseEvents(body: Uint8Array, config: WebhookConfig): LineInboxEvent[] | 'invalid_body' | 'wrong_destination' {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(utf8.decode(body));
+  } catch {
+    return 'invalid_body';
+  }
+  const packet = envelope.safeParse(decoded);
+  if (!packet.success) return 'invalid_body';
+  if (packet.data.destination !== config.destination) return 'wrong_destination';
+
+  const events: LineInboxEvent[] = [];
+  for (const raw of packet.data.events) {
+    const event = eventHeader.safeParse(raw);
+    if (!event.success) return 'invalid_body';
+    if (event.data.type !== 'message' && event.data.type !== 'postback') continue;
+
+    const mode = tag.safeParse(event.data.mode);
+    if (!mode.success) return 'invalid_body';
+    if (mode.data !== 'active') continue;
+
+    const source = sourceHeader.safeParse(event.data.source);
+    if (!source.success) return 'invalid_body';
+    if (source.data.type !== 'user') continue;
+
+    const user = userId.safeParse(source.data.userId);
+    if (!user.success) return 'invalid_body';
+    const actor = config.actorsByLineUserId.get(user.data);
+    if (actor === undefined) continue;
+
+    const identity = {
+      destination: config.destination,
+      providerId: config.providerId,
+      webhookEventId: event.data.webhookEventId,
+      userId: user.data,
+      actorId: actor,
+      timestamp: event.data.timestamp,
+    };
+    if (event.data.type === 'postback') {
+      const postback = postbackHeader.safeParse(event.data.postback);
+      if (!postback.success) return 'invalid_body';
+      if (!postback.data.data.startsWith(lineActionPrefix)) continue;
+      const normalized = linePostbackEvent.safeParse({ ...identity, data: postback.data.data });
+      if (!normalized.success) return 'invalid_body';
+      events.push(normalized.data);
+      continue;
+    }
+    const message = messageHeader.safeParse(event.data.message);
+    if (!message.success) return 'invalid_body';
+    if (message.data.type !== 'text') continue;
+    const normalized = lineTextEvent.safeParse({ ...identity, messageId: message.data.id, text: message.data.text });
+    if (!normalized.success) return 'invalid_body';
+    events.push(normalized.data);
+  }
+  return events;
+}

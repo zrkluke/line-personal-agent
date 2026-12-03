@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { assess } from './agent.js';
 import { CaseService } from './case-service.js';
 import { approval, archiveSelection, Rejected, request, type Proposal } from './domain.js';
-import { LineInbox, lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineInboxEvent } from './line-inbox.js';
+import { lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineInboxEvent } from './line-events.js';
+import { LineInbox } from './line-inbox.js';
 import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
 
 const command = z.discriminatedUnion('kind', [
