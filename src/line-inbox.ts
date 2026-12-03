@@ -1,4 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { lineDeliverySchema } from './line-delivery-ledger.js';
 import { linePostbackEvent, lineTextEvent, type LineEventKey, type LineInboxEvent } from './line-events.js';
 
 export class LineInbox {
@@ -33,14 +34,10 @@ export class LineInbox {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS line_work_pending ON line_work(destination, providerId, id) WHERE reply IS NULL;
       CREATE INDEX IF NOT EXISTS line_work_pending_user ON line_work(destination, providerId, userId, id) WHERE reply IS NULL;
-      CREATE TABLE IF NOT EXISTS line_deliveries (
-        workId INTEGER PRIMARY KEY REFERENCES line_work(id), deliveryId TEXT NOT NULL UNIQUE,
-        state TEXT NOT NULL CHECK(state IN ('sending','sent','cancelled','failed','unknown')),
-        startedAt INTEGER NOT NULL, leaseUntil INTEGER NOT NULL, finishedAt INTEGER, receipt TEXT,
-        CHECK((state = 'sending') = (finishedAt IS NULL)),
-        CHECK((state = 'sent') = (receipt IS NOT NULL))
-      ) STRICT;
+      CREATE VIEW IF NOT EXISTS line_delivery_queue AS
+        SELECT id,destination,providerId,webhookEventId,userId,kind,reply FROM line_work;
     `);
+    db.exec(lineDeliverySchema('line_work'));
     this.insert = db.prepare(`
       INSERT INTO line_inbox (destination, webhookEventId, providerId, userId, actorId, messageId, text, timestamp)
       VALUES ($destination, $webhookEventId, $providerId, $userId, $actorId, $messageId, $text, $timestamp)
