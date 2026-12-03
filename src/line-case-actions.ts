@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { assess } from './agent.js';
 import { CaseService } from './case-service.js';
 import { approval, archiveSelection, Rejected, request, type Proposal } from './domain.js';
-import { LineInbox, lineActionData, lineActionPrefix, type LineEventKey, type LineInboxEvent } from './line-inbox.js';
+import { LineInbox, lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineInboxEvent } from './line-inbox.js';
+import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
 
 const command = z.discriminatedUnion('kind', [
   archiveSelection.omit({ actorId: true, eventId: true, intent: true }).extend({ kind: z.literal('select') }),
@@ -22,6 +23,15 @@ export type LineChannel = {
 function requestId(key: LineEventKey): string {
   return 'line-request:' + createHash('sha256').update(JSON.stringify([key.destination, key.webhookEventId])).digest('hex');
 }
+
+const operationText = {
+  prepared: '已批准歸檔，正在等待處理。',
+  blocked: '歸檔暫停，請重新檢查批准與權限。',
+  dispatching: '歸檔正在處理。',
+  succeeded: '歸檔已完成。',
+  failed: '歸檔未完成。',
+  unknown: '歸檔結果待核對。',
+};
 
 export class LineCaseActions {
   readonly inbox: LineInbox;
@@ -70,11 +80,29 @@ export class LineCaseActions {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
     }
+    return this.buttonData(data, action.kind);
+  }
+
+  private buttonData(data: string, kind: Command['kind']): LineButton {
     return {
       type: 'postback' as const,
-      label: action.kind === 'select' ? '選擇此案件與來源' : '批准歸檔',
+      label: kind === 'select' ? '選擇此案件與來源' : '批准歸檔',
       data,
     };
+  }
+
+  private loadCommand(event: LineInboxEvent, data: string) {
+    const row = this.db.prepare(`
+      SELECT command FROM line_case_actions WHERE data=? AND destination=? AND providerId=? AND userId=? AND actorId=?
+    `).get(data, event.destination, event.providerId, event.userId, event.actorId);
+    if (typeof row?.command !== 'string') throw new Rejected('按鈕無法使用');
+    return command.parse(JSON.parse(row.command));
+  }
+
+  private buttonForReply(event: LineInboxEvent, button: LineButton, intended: Command) {
+    const stored = this.loadCommand(event, button.data);
+    if (JSON.stringify(stored) !== JSON.stringify(command.parse(intended))) throw new Rejected('按鈕已失效');
+    return this.buttonData(button.data, intended.kind);
   }
 
   private approvalButton(event: LineInboxEvent, proposal: Proposal) {
@@ -99,11 +127,7 @@ export class LineCaseActions {
 
   processPostback(key: LineEventKey) {
     const event = this.requireEvent(this.inbox.postback(key));
-    const row = this.db.prepare(`
-      SELECT command FROM line_case_actions WHERE data=? AND destination=? AND providerId=? AND userId=? AND actorId=?
-    `).get(event.data, event.destination, event.providerId, event.userId, event.actorId);
-    if (typeof row?.command !== 'string') throw new Rejected('按鈕無法使用');
-    const action = command.parse(JSON.parse(row.command));
+    const action = this.loadCommand(event, event.data);
     const identity = { actorId: event.actorId, eventId: event.data };
     if (action.kind === 'approve') {
       const operation = this.cases.approve({ ...identity, proposalId: action.proposalId, revision: action.revision });
@@ -113,5 +137,35 @@ export class LineCaseActions {
       revision: action.revision, caseId: action.caseId, sourceId: action.sourceId, sourceVersion: action.sourceVersion });
     if (selected.kind !== 'pending') return selected;
     return { ...selected, button: this.approvalButton(event, selected.proposal) };
+  }
+
+  messageForDelivery(key: LineEventKey, kind: LineEventKind, userId: string, draft: ReplyDraft): LineReplyMessage {
+    const event = this.requireEvent(kind === 'text' ? this.inbox.text(key) : this.inbox.postback(key));
+    if (event.userId !== userId) throw new Rejected('收件者已失效');
+    switch (draft.kind) {
+      case 'answer': {
+        const current = this.cases.sourceForReply(event.actorId, draft.source);
+        return { text: `${current.excerpt}\n來源 ${current.sourceId} 第 ${current.version} 版` };
+      }
+      case 'ask': {
+        if (!('text' in event) || draft.requestEventId !== requestId(event)) throw new Rejected('補問已失效');
+        const ask = this.cases.askForReply(request.parse({ actorId: event.actorId,
+          eventId: draft.requestEventId, prompt: event.text }));
+        if (!ask.archiveCandidate || !draft.button) return { text: ask.question };
+        return { text: ask.question, button: this.buttonForReply(event, draft.button, { kind: 'select',
+          requestEventId: ask.requestEventId, revision: ask.revision, ...ask.archiveCandidate }) };
+      }
+      case 'pending': {
+        const p = this.cases.proposalForReply(event.actorId, draft.proposal);
+        return { text: `待批准歸檔\n案件 ${p.caseId}，來源 ${p.sourceId} 第 ${p.sourceVersion} 版\n目的地 ${p.destination}`,
+          button: this.buttonForReply(event, draft.button, { kind: 'approve', proposalId: p.proposalId, revision: p.revision }) };
+      }
+      case 'recorded': {
+        const current = this.cases.operationForReply(event.actorId, draft.operation.operationKey);
+        return { text: operationText[current.state] };
+      }
+      case 'unfinished':
+        return { text: '這次未能完成處理，請重新提出請求。' };
+    }
   }
 }

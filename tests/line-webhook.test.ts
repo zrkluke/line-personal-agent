@@ -13,6 +13,7 @@ import { askStep, check, find, finishReply, read, script, seed } from '../exampl
 import { CaseService } from '../src/case-service.js';
 import { Rejected } from '../src/domain.js';
 import { LineCaseActions } from '../src/line-case-actions.js';
+import { LineDelivery } from '../src/line-delivery.js';
 import { LineInbox } from '../src/line-inbox.js';
 import { createLineWebhookHandler } from '../src/line-webhook.js';
 import { LineWork } from '../src/line-work.js';
@@ -603,6 +604,254 @@ test('SQLite 暫時無法領取時，原背景循環在可寫後保存含來源�
     stop.abort();
     await running;
   }
+});
+
+const lineKey = (webhookEventId: string) => ({ destination: config.destination, webhookEventId });
+const answerSource = () => script(read(), finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 }));
+
+test('待送回覆以原 LINE 使用者為收件者，外部回執與交付時間會保存', async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, answerSource());
+  const text = textEvent('delivery-answer', '請讀 source-a');
+  assert.equal((await send(packet(text))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  let calls = 0;
+  const delivery = new LineDelivery(db, config, async payload => {
+    calls++;
+    assert.equal(payload.userId, text.source.userId);
+    assert.equal(payload.destination, config.destination);
+    assert.equal(payload.providerId, config.providerId);
+    assert.match(payload.message.text, /source-a 第 1 版/);
+    assert.match(payload.message.text, /合成補件提及文件案的收據/);
+    assert.equal(payload.message.button, undefined);
+    assert.equal(delivery.record(lineKey(text.webhookEventId))?.state, 'sending');
+    return { kind: 'sent', receipt: 'synthetic-line-receipt' };
+  }, () => 123_456);
+  const sent = await delivery.sendNext();
+  assert.equal(sent?.state, 'sent');
+  assert.equal(sent.receipt, 'synthetic-line-receipt');
+  assert.equal(sent.startedAt, 123_456);
+  assert.equal(sent.finishedAt, 123_456);
+  assert.deepEqual(delivery.record(lineKey(text.webhookEventId)), sent);
+  assert.deepEqual(work.pendingReplies(), []);
+  assert.equal((await send(packet({ ...text, deliveryContext: { isRedelivery: true } }))).status, 200);
+  assert.equal(await work.runOnce(), 'idle');
+  assert.equal(await delivery.sendNext(), undefined);
+  assert.equal(calls, 1);
+});
+
+for (const [label, change] of Object.entries({
+  '來源撤權': "DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'",
+  '案件撤權': "DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'",
+  '來源改版': "UPDATE sources SET version=2 WHERE sourceId='source-a'",
+  '待送收件者與原事件不符': "UPDATE line_work SET userId='synthetic-user-b' WHERE webhookEventId='restricted'",
+})) {
+  test(label + '時取消已保存的回答，傳送端收不到內容', async t => {
+    const db = memoryDb(t);
+    seedAfterSchema(db);
+    const send = await start(t, db);
+    const work = new LineWork(db, config, answerSource());
+    assert.equal((await send(packet(textEvent('restricted', '請讀 source-a')))).status, 200);
+    assert.equal(await work.runOnce(), 'completed');
+    db.exec(change);
+    let calls = 0;
+    const delivery = new LineDelivery(db, config, async () => { calls++; return { kind: 'failed' }; });
+    assert.equal((await delivery.sendNext())?.state, 'cancelled');
+    assert.equal(delivery.record(lineKey('restricted'))?.receipt, null);
+    assert.equal(calls, 0);
+    assert.deepEqual(work.pendingReplies(), []);
+  });
+}
+
+test('LINE 帳號在草稿建立後重新綁定時取消傳送', async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const actors = new Map(config.actorsByLineUserId);
+  const channel = { ...config, actorsByLineUserId: actors };
+  const send = await start(t, db, channel);
+  const work = new LineWork(db, channel, answerSource());
+  let calls = 0;
+  const delivery = new LineDelivery(db, channel, async () => { calls++; return { kind: 'failed' }; });
+  assert.equal((await send(packet(textEvent('rebound')))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  actors.set('synthetic-user', 'lawyer-b');
+  assert.equal((await delivery.sendNext())?.state, 'cancelled');
+  assert.equal(calls, 0);
+});
+
+test('補問派送依最新權限改寫，撤權後問句不揭露原案件或舊按鈕', async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, script(read(), check('case-b'), read(), check()));
+  assert.equal((await send(packet(textEvent('mismatch'), textEvent('candidate')))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  assert.equal(await work.runOnce(), 'completed');
+  const [mismatch, candidate] = work.pendingReplies();
+  assert.ok(mismatch?.reply.kind === 'ask' && candidate?.reply.kind === 'ask');
+  assert.match(mismatch.reply.question, /case-b/);
+  assert.ok(candidate.reply.button);
+  db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'");
+  let calls = 0;
+  const delivery = new LineDelivery(db, config, async ({ message }) => {
+    calls++;
+    assert.doesNotMatch(message.text, /case-a|case-b|source-a/);
+    assert.equal(message.button, undefined);
+    return { kind: 'sent', receipt: `safe-ask-${calls}` };
+  });
+  assert.equal((await delivery.sendNext())?.state, 'sent');
+  assert.equal((await delivery.sendNext())?.state, 'sent');
+  assert.equal(calls, 2);
+});
+
+test('選案按鈕能從交付端送出，歸檔目的地變更後取消已入列的批准按鈕', async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, script(read(), check()));
+  let deliveredButton: string | undefined;
+  const delivery = new LineDelivery(db, config, async ({ message }) => {
+    assert.equal(deliveredButton, undefined);
+    assert.ok(message.button);
+    deliveredButton = message.button.data;
+    return { kind: 'sent', receipt: 'select-button' };
+  });
+  assert.equal((await send(packet(textEvent('for-selection')))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  assert.equal((await delivery.sendNext())?.state, 'sent');
+  assert.ok(deliveredButton);
+  assert.equal((await send(packet(postbackEvent('selected', deliveredButton)))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  assert.equal(work.pendingReplies()[0]?.reply.kind, 'pending');
+  db.exec("UPDATE cases SET destination='another-folder' WHERE caseId='case-a'");
+  assert.equal((await delivery.sendNext())?.state, 'cancelled');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
+});
+
+test('批准按鈕可以正常送出，批准後撤銷來源權限會取消狀態回覆', async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, script(read(), check()));
+  const buttons: string[] = [];
+  const delivery = new LineDelivery(db, config, async ({ message }) => {
+    assert.ok(message.button);
+    buttons.push(message.button.data);
+    return { kind: 'sent', receipt: `case-action-${buttons.length}` };
+  });
+  assert.equal((await send(packet(textEvent('can-approve')))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  assert.equal((await delivery.sendNext())?.state, 'sent');
+  const selection = buttons[0];
+  assert.ok(selection);
+  assert.equal((await send(packet(postbackEvent('valid-selection', selection)))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  assert.equal((await delivery.sendNext())?.state, 'sent');
+  const approval = buttons[1];
+  assert.ok(approval);
+  assert.notEqual(approval, selection);
+  assert.equal((await send(packet(postbackEvent('valid-approval', approval)))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  assert.equal(work.pendingReplies()[0]?.reply.kind, 'recorded');
+  db.exec("DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'");
+  assert.equal((await delivery.sendNext())?.state, 'cancelled');
+  assert.equal(buttons.length, 2);
+});
+
+test('明確未送出、傳送結果不明及逾時分別記錄，皆不盲目重試', async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, script(askStep(), askStep(), askStep()));
+  assert.equal((await send(packet(textEvent('not-sent'), textEvent('uncertain'), textEvent('timed-out')))).status, 200);
+  for (let i = 0; i < 3; i++) assert.equal(await work.runOnce(), 'completed');
+  let calls = 0;
+  const delivery = new LineDelivery(db, config, async () => {
+    calls++;
+    if (calls === 1) return { kind: 'failed' };
+    if (calls === 2) throw new Error('synthetic connection interruption');
+    return new Promise(() => {});
+  });
+  assert.equal((await delivery.sendNext())?.state, 'failed');
+  assert.equal((await delivery.sendNext())?.state, 'unknown');
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  const late = delivery.sendNext();
+  deadline.abort();
+  assert.equal((await late)?.state, 'unknown');
+  assert.equal(await delivery.sendNext(), undefined);
+  assert.equal(calls, 3);
+});
+
+test('破損的待送草稿標為未送出，下一筆可以繼續傳送', async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, script(askStep(), askStep(), askStep()));
+  assert.equal((await send(packet(textEvent('bad-json'), textEvent('bad-draft'), textEvent('good-draft')))).status, 200);
+  for (let i = 0; i < 3; i++) assert.equal(await work.runOnce(), 'completed');
+  db.prepare('UPDATE line_work SET reply=? WHERE webhookEventId=?').run('{', 'bad-json');
+  db.prepare('UPDATE line_work SET reply=? WHERE webhookEventId=?').run('{"kind":"answer"}', 'bad-draft');
+  let calls = 0;
+  const delivery = new LineDelivery(db, config, async () => {
+    calls++;
+    return { kind: 'sent', receipt: 'good-draft-receipt' };
+  });
+  assert.equal((await delivery.sendNext())?.state, 'failed');
+  assert.equal((await delivery.sendNext())?.state, 'failed');
+  assert.equal(calls, 0);
+  assert.equal((await delivery.sendNext())?.state, 'sent');
+  assert.equal(delivery.record(lineKey('good-draft'))?.receipt, 'good-draft-receipt');
+  assert.equal(calls, 1);
+});
+
+test('傳送成功後交付寫入中斷，另一個程序保留待核對且不自動重送', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'line-delivery-restart-'));
+  const file = join(directory, 'local.sqlite');
+  let db = new DatabaseSync(file);
+  const peerDb = new DatabaseSync(file);
+  t.after(() => {
+    if (db.isOpen) db.close();
+    peerDb.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, answerSource());
+  assert.equal((await send(packet(textEvent('lost-receipt')))).status, 200);
+  assert.equal(await work.runOnce(), 'completed');
+  let now = 100_000;
+  let calls = 0;
+  const transport = async () => { calls++; return { kind: 'sent' as const, receipt: 'synthetic-accepted' }; };
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const first = new LineDelivery(db, config, async () => {
+    entered.resolve();
+    await finish.promise;
+    return transport();
+  }, () => now);
+  const peer = new LineDelivery(peerDb, config, transport, () => now);
+  db.exec(`CREATE TEMP TRIGGER fail_delivery BEFORE UPDATE OF state ON line_deliveries WHEN NEW.state='sent'
+    BEGIN SELECT RAISE(ABORT, 'simulated receipt storage failure'); END`);
+  const sending = first.sendNext();
+  try {
+    assert.equal(await Promise.race([entered.promise.then(() => 'entered'), sending]), 'entered');
+    assert.equal(await peer.sendNext(), undefined);
+  } finally {
+    finish.resolve();
+    await assert.rejects(sending, /simulated receipt storage failure/);
+  }
+  assert.equal(first.record(lineKey('lost-receipt'))?.state, 'sending');
+  db.close();
+  db = new DatabaseSync(file);
+  now += 60_000;
+  const reopened = new LineDelivery(db, config, transport, () => now);
+  assert.equal(await reopened.sendNext(), undefined);
+  assert.equal(reopened.record(lineKey('lost-receipt'))?.state, 'unknown');
+  assert.equal(reopened.record(lineKey('lost-receipt'))?.receipt, null);
+  assert.equal(calls, 1);
 });
 
 test('LINE webhook reports storage failures with a fixed code and retries the entire batch', async t => {

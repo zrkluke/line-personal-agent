@@ -30,6 +30,7 @@ export type LineTextEvent = z.infer<typeof lineTextEvent>;
 export type LinePostbackEvent = z.infer<typeof linePostbackEvent>;
 export type LineInboxEvent = LineTextEvent | LinePostbackEvent;
 export type LineEventKey = { destination: string; webhookEventId: string };
+export type LineEventKind = 'text' | 'postback';
 
 export class LineInbox {
   private readonly insert: StatementSync;
@@ -63,6 +64,13 @@ export class LineInbox {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS line_work_pending ON line_work(destination, providerId, id) WHERE reply IS NULL;
       CREATE INDEX IF NOT EXISTS line_work_pending_user ON line_work(destination, providerId, userId, id) WHERE reply IS NULL;
+      CREATE TABLE IF NOT EXISTS line_deliveries (
+        workId INTEGER PRIMARY KEY REFERENCES line_work(id), deliveryId TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL CHECK(state IN ('sending','sent','cancelled','failed','unknown')),
+        startedAt INTEGER NOT NULL, leaseUntil INTEGER NOT NULL, finishedAt INTEGER, receipt TEXT,
+        CHECK((state = 'sending') = (finishedAt IS NULL)),
+        CHECK((state = 'sent') = (receipt IS NOT NULL))
+      ) STRICT;
     `);
     this.insert = db.prepare(`
       INSERT INTO line_inbox (destination, webhookEventId, providerId, userId, actorId, messageId, text, timestamp)

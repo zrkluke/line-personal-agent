@@ -3,9 +3,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
 import type { LanguageModel } from 'ai';
 import { z } from 'zod';
-import { archiveSelection, eventId, operation, proposal, Rejected, source } from './domain.js';
+import { Rejected } from './domain.js';
 import { LineCaseActions, type LineChannel } from './line-case-actions.js';
-import { LineInbox, lineActionData } from './line-inbox.js';
+import { LineInbox } from './line-inbox.js';
+import { replyDraft } from './line-reply.js';
 
 const claimRow = z.object({
   id: z.int(), attemptId: z.string(), attempts: z.int(), destination: z.string(), webhookEventId: z.string(),
@@ -13,16 +14,6 @@ const claimRow = z.object({
 });
 type Claim = z.infer<typeof claimRow>;
 
-const button = z.object({ type: z.literal('postback'), label: z.string(), data: lineActionData });
-const replyDraft = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('ask'), question: z.string(), requestEventId: eventId, expiresAt: z.int(),
-    archiveCandidate: archiveSelection.pick({ caseId: true, sourceId: true, sourceVersion: true }).optional(),
-    button: button.optional() }),
-  z.object({ kind: z.literal('answer'), source }),
-  z.object({ kind: z.literal('pending'), proposal, button }),
-  z.object({ kind: z.literal('recorded'), operation }),
-  z.object({ kind: z.literal('unfinished') }),
-]);
 const draftRow = z.object({
   destination: z.string(), webhookEventId: z.string(), userId: z.string(),
   reply: z.string().transform(text => replyDraft.parse(JSON.parse(text))),
@@ -116,8 +107,10 @@ export class LineWork {
   pendingReplies(limit = 100) {
     const boundedLimit = z.int().min(1).max(100).parse(limit);
     return this.db.prepare(`
-      SELECT destination,webhookEventId,userId,reply FROM line_work
-      WHERE destination=? AND providerId=? AND reply IS NOT NULL ORDER BY id LIMIT ?
+      SELECT w.destination,w.webhookEventId,w.userId,w.reply FROM line_work w
+      WHERE w.destination=? AND w.providerId=? AND w.reply IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM line_deliveries d WHERE d.workId=w.id)
+      ORDER BY w.id LIMIT ?
     `).all(this.channel.destination, this.channel.providerId, boundedLimit).map(row => draftRow.parse(row));
   }
 }

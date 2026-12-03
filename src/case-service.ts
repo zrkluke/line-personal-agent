@@ -193,6 +193,22 @@ export class CaseService {
     return source.parse(row);
   }
 
+  sourceForReply(actor: ActorId, observed: Pick<Source, 'sourceId' | 'caseId' | 'version'>): Source {
+    const current = this.lookupSource(actor, observed.sourceId);
+    if (current.caseId !== observed.caseId || current.version !== observed.version) {
+      throw new Rejected('回答使用的案件或來源版本已變更');
+    }
+    return current;
+  }
+
+  askForReply(input: Request): Ask {
+    const bound = this.db.prepare('SELECT 1 FROM events WHERE eventId=? AND binding=?')
+      .get(input.eventId, JSON.stringify(['request', input.actorId, input.prompt]));
+    const saved = bound && this.savedResult(input);
+    if (!saved || !('kind' in saved) || saved.kind !== 'ask') throw new Rejected('補問已失效');
+    return saved;
+  }
+
   private validateAccess(p: Proposal) {
     const current = this.lookupSource(p.actorId, p.sourceId);
     if (current.caseId !== p.caseId) throw new Rejected('來源所屬案件已變更');
@@ -308,6 +324,27 @@ export class CaseService {
     const row = this.db.prepare('SELECT * FROM proposals WHERE proposalId=?').get(id);
     if (!row) throw new Rejected('無法確認此提案');
     return proposal.parse(row);
+  }
+
+  proposalForReply(actor: ActorId, observed: Pick<Proposal, 'proposalId' | 'revision'>): Proposal {
+    const current = this.loadProposal(observed.proposalId);
+    if (current.actorId !== actor || current.revision !== observed.revision
+      || this.db.prepare('SELECT 1 FROM operation_approvals WHERE proposalId=?').get(current.proposalId)) {
+      throw new Rejected('提案已失效');
+    }
+    this.validateSnapshot(current);
+    return current;
+  }
+
+  operationForReply(actor: ActorId, key: OperationKey): Operation {
+    const row = this.db.prepare(`
+      SELECT p.* FROM proposals p JOIN operation_approvals a USING(proposalId)
+      WHERE a.operationKey=? AND p.actorId=? ORDER BY p.proposalId LIMIT 1
+    `).get(key, actor);
+    if (!row) throw new Rejected('無法回覆此操作');
+    const p = proposal.parse(row);
+    this.sourceForReply(actor, { sourceId: p.sourceId, caseId: p.caseId, version: p.sourceVersion });
+    return this.status(key);
   }
 
   approve(click: z.input<typeof approval>): Operation {
