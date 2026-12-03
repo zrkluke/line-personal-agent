@@ -43,13 +43,15 @@ function processHasExited(pid: number) {
 export class CaseService {
   readonly #reads = new WeakMap<Source, Request>();
 
-  constructor(private readonly db: DatabaseSync, private readonly now = Date.now) {
+  constructor(private readonly db: DatabaseSync, private readonly now = Date.now,
+    private readonly assertCurrent?: () => void) {
     db.exec(schema);
   }
 
   private transaction<T>(run: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.assertCurrent?.();
       const result = run();
       this.db.exec('COMMIT');
       return result;

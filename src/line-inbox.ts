@@ -38,9 +38,11 @@ export class LineInbox {
   private readonly matchPostback: StatementSync;
   private readonly findText: StatementSync;
   private readonly findPostback: StatementSync;
+  private readonly enqueue: StatementSync;
 
   constructor(private readonly db: DatabaseSync) {
     db.exec(`
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS line_inbox (
         destination TEXT NOT NULL, webhookEventId TEXT NOT NULL, providerId TEXT NOT NULL,
         userId TEXT NOT NULL, actorId TEXT NOT NULL, messageId TEXT NOT NULL, text TEXT NOT NULL,
@@ -51,6 +53,16 @@ export class LineInbox {
         userId TEXT NOT NULL, actorId TEXT NOT NULL, data TEXT NOT NULL,
         timestamp INTEGER NOT NULL, PRIMARY KEY (destination, webhookEventId)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS line_work (
+        id INTEGER PRIMARY KEY, destination TEXT NOT NULL, providerId TEXT NOT NULL,
+        userId TEXT NOT NULL, webhookEventId TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('text','postback')),
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0), attemptId TEXT, leaseUntil INTEGER,
+        reply TEXT, UNIQUE(destination, webhookEventId),
+        CHECK((attemptId IS NULL) = (leaseUntil IS NULL)),
+        CHECK(reply IS NULL OR attemptId IS NULL)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS line_work_pending ON line_work(destination, providerId, id) WHERE reply IS NULL;
+      CREATE INDEX IF NOT EXISTS line_work_pending_user ON line_work(destination, providerId, userId, id) WHERE reply IS NULL;
     `);
     this.insert = db.prepare(`
       INSERT INTO line_inbox (destination, webhookEventId, providerId, userId, actorId, messageId, text, timestamp)
@@ -76,6 +88,10 @@ export class LineInbox {
     `);
     this.findText = db.prepare('SELECT * FROM line_inbox WHERE destination = ? AND webhookEventId = ?');
     this.findPostback = db.prepare('SELECT * FROM line_postbacks WHERE destination = ? AND webhookEventId = ?');
+    this.enqueue = db.prepare(`
+      INSERT INTO line_work (destination,providerId,userId,webhookEventId,kind) VALUES (?,?,?,?,?)
+      ON CONFLICT (destination,webhookEventId) DO NOTHING
+    `);
   }
 
   text(key: LineEventKey) {
@@ -106,6 +122,8 @@ export class LineInbox {
           this.db.exec('ROLLBACK');
           return 'conflict';
         }
+        this.enqueue.run(event.destination, event.providerId, event.userId, event.webhookEventId,
+          'data' in event ? 'postback' : 'text');
       }
       this.db.exec('COMMIT');
       return 'saved';

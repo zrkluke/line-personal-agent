@@ -7,12 +7,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { check, find, read, script, seed } from '../examples/synthetic.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { MockLanguageModelV4 } from 'ai/test';
+import { askStep, check, find, finishReply, read, script, seed } from '../examples/synthetic.js';
 import { CaseService } from '../src/case-service.js';
 import { Rejected } from '../src/domain.js';
 import { LineCaseActions } from '../src/line-case-actions.js';
 import { LineInbox } from '../src/line-inbox.js';
 import { createLineWebhookHandler } from '../src/line-webhook.js';
+import { LineWork } from '../src/line-work.js';
 
 const config = {
   destination: 'synthetic-bot',
@@ -410,6 +413,196 @@ test('過期的批准、未發出的按鈕及改版後的選案不能建立操�
   assert.throws(() => actions.processPostback(key('late')), /過期/);
   assert.equal(db.prepare('SELECT count(*) AS n FROM proposals').get()?.n, 1);
   assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+});
+
+test('簽章收件與待辦一起提交，背景程序自動處理文字及各自獨立的按鈕', { timeout: 7_000 }, async t => {
+  const db = memoryDb(t);
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, script(find(), read(), check()));
+  const stop = new AbortController();
+  const running = work.run(stop.signal);
+  async function replyFor(id: string) {
+    for (let i = 0; i < 150; i++) {
+      const result = work.pendingReplies().find(row => row.webhookEventId === id);
+      if (result) return result.reply;
+      await sleep(20);
+    }
+    assert.fail('背景程序未保存待送回覆：' + id);
+  }
+  try {
+    db.exec(`CREATE TEMP TRIGGER fail_enqueue BEFORE INSERT ON line_work WHEN NEW.webhookEventId='root'
+      BEGIN SELECT RAISE(ABORT, 'simulated queue failure'); END`);
+    const text = textEvent('root', '請建議將 source-a 歸檔至 case-a');
+    assert.equal((await send(packet(textEvent('before-root'), text))).status, 503);
+    assert.deepEqual(savedEvents(db), []);
+    assert.deepEqual(work.pendingReplies(), []);
+    db.exec('DROP TRIGGER fail_enqueue');
+    assert.equal((await send(packet(text))).status, 200);
+    const ask = await replyFor('root');
+    assert.ok(ask.kind === 'ask' && ask.button);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM proposals').get()?.n, 0);
+
+    const choose = postbackEvent('choose-in-background', ask.button.data);
+    assert.equal((await send(packet(choose))).status, 200);
+    const chosen = await replyFor('choose-in-background');
+    assert.equal(chosen.kind, 'pending');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+
+    const approve = postbackEvent('approve-in-background', chosen.button.data);
+    assert.equal((await send(packet(approve))).status, 200);
+    const approved = await replyFor('approve-in-background');
+    assert.equal(approved.kind, 'recorded');
+    assert.equal(approved.operation.state, 'prepared');
+    assert.equal((await send(packet(choose, { ...approve, deliveryContext: { isRedelivery: true } }))).status, 200);
+    assert.equal(await work.runOnce(), 'idle');
+    assert.equal(work.pendingReplies().length, 3);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 1);
+  } finally {
+    stop.abort();
+    await running;
+  }
+});
+
+function seedAfterSchema(db: DatabaseSync) {
+  new CaseService(db);
+  seed(db);
+}
+
+test('待送回覆寫入中斷後重開，領回待辦並使用原補問', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'line-work-recovery-'));
+  const file = join(directory, 'local.sqlite');
+  let db = new DatabaseSync(file);
+  t.after(() => {
+    if (db.isOpen) db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  seedAfterSchema(db);
+  let now = 100_000;
+  const first = new LineWork(db, config, script(read(), check()), () => now);
+  const send = await start(t, db);
+  assert.equal((await send(packet(textEvent('interrupted')))).status, 200);
+  db.exec(`CREATE TEMP TRIGGER fail_reply BEFORE UPDATE OF reply ON line_work
+    BEGIN SELECT RAISE(ABORT, 'simulated reply storage failure'); END`);
+  await assert.rejects(first.runOnce(), /simulated reply storage failure/);
+  assert.deepEqual(first.pendingReplies(), []);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM clarifications').get()?.n, 1);
+  for (let i = 0; i < 2; i++) {
+    now += 60_000;
+    await assert.rejects(first.runOnce(), /simulated reply storage failure/);
+  }
+  db.close();
+
+  db = new DatabaseSync(file);
+  const replayModel = script();
+  const recovered = new LineWork(db, config, replayModel, () => now);
+  assert.equal(await recovered.runOnce(), 'idle');
+  now += 60_000;
+  assert.equal(await recovered.runOnce(), 'completed');
+  assert.equal(replayModel.doGenerateCalls.length, 0);
+  const [result] = recovered.pendingReplies();
+  assert.ok(result?.reply.kind === 'ask' && result.reply.button);
+  assert.equal(result.webhookEventId, 'interrupted');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM line_case_actions').get()?.n, 1);
+  assert.equal(await recovered.runOnce(), 'idle');
+});
+
+test('同一私訊依入列順序處理，租期已失效的舊模型無法寫入補問或待送回覆', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'line-work-fencing-'));
+  const file = join(directory, 'local.sqlite');
+  const writer = new DatabaseSync(file);
+  const reader = new DatabaseSync(file);
+  t.after(() => {
+    writer.close();
+    reader.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  seedAfterSchema(writer);
+  let now = 100_000;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const claimedAgain = Promise.withResolvers<void>();
+  const releaseNew = Promise.withResolvers<void>();
+  const steps = [read()];
+  const delayedModel = new MockLanguageModelV4({ doGenerate: async () => {
+    const step = steps.shift();
+    if (step) return step;
+    entered.resolve();
+    await release.promise;
+    return check();
+  } });
+  const old = new LineWork(writer, config, delayedModel, () => now);
+  let freshCalls = 0;
+  const freshModel = new MockLanguageModelV4({ doGenerate: async () => {
+    if (++freshCalls === 2) {
+      claimedAgain.resolve();
+      await releaseNew.promise;
+    }
+    return askStep();
+  } });
+  const fresh = new LineWork(reader, config, freshModel, () => now);
+  const send = await start(t, writer);
+  const another = textEvent('other-user');
+  assert.equal((await send(packet(textEvent('first'), textEvent('second'),
+    { ...another, source: { type: 'user', userId: 'synthetic-user-b' } }))).status, 200);
+  const oldResult = old.runOnce();
+  let recoveredResult: ReturnType<LineWork['runOnce']> | undefined;
+  try {
+    assert.equal(await Promise.race([entered.promise.then(() => 'entered'), oldResult]), 'entered');
+    assert.equal(await fresh.runOnce(), 'completed');
+    assert.deepEqual(fresh.pendingReplies().map(row => row.webhookEventId), ['other-user']);
+    assert.equal(await fresh.runOnce(), 'idle');
+    now += 60_000;
+    recoveredResult = fresh.runOnce();
+    assert.equal(await Promise.race([claimedAgain.promise.then(() => 'claimed'), recoveredResult]), 'claimed');
+    release.resolve();
+    assert.equal(await oldResult, 'superseded');
+    assert.deepEqual(fresh.pendingReplies().map(row => row.webhookEventId), ['other-user']);
+    assert.equal(writer.prepare('SELECT count(*) AS n FROM clarifications').get()?.n, 1);
+    releaseNew.resolve();
+    assert.equal(await recoveredResult, 'completed');
+    assert.equal(await fresh.runOnce(), 'completed');
+    assert.deepEqual(fresh.pendingReplies().map(row => row.webhookEventId), ['first', 'second', 'other-user']);
+  } finally {
+    release.resolve();
+    releaseNew.resolve();
+    await oldResult;
+    await recoveredResult;
+  }
+});
+
+test('SQLite 暫時無法領取時，原背景循環在可寫後保存含來源的回覆', { timeout: 6_000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'line-work-locked-'));
+  const file = join(directory, 'local.sqlite');
+  const db = new DatabaseSync(file);
+  const locker = new DatabaseSync(file);
+  t.after(() => {
+    db.close();
+    locker.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  seedAfterSchema(db);
+  const send = await start(t, db);
+  const work = new LineWork(db, config, script(read(), finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 })));
+  assert.equal((await send(packet(textEvent('answer', '請讀 source-a')))).status, 200);
+  db.exec('PRAGMA busy_timeout=0');
+  locker.exec('BEGIN IMMEDIATE');
+  const stop = new AbortController();
+  const running = work.run(stop.signal);
+  try {
+    assert.deepEqual(work.pendingReplies(), []);
+    locker.exec('COMMIT');
+    for (let i = 0; i < 150 && work.pendingReplies().length === 0; i++) await sleep(20);
+    const [finished] = work.pendingReplies();
+    assert.ok(finished?.reply.kind === 'answer');
+    assert.equal(finished.reply.source.sourceId, 'source-a');
+    assert.equal(finished.reply.source.version, 1);
+    assert.equal(finished.reply.source.excerpt, '合成補件提及文件案的收據。');
+  } finally {
+    if (locker.isTransaction) locker.exec('ROLLBACK');
+    stop.abort();
+    await running;
+  }
 });
 
 test('LINE webhook reports storage failures with a fixed code and retries the entire batch', async t => {

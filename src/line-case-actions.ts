@@ -4,7 +4,7 @@ import type { LanguageModel } from 'ai';
 import { z } from 'zod';
 import { assess } from './agent.js';
 import { CaseService } from './case-service.js';
-import { approval, archiveSelection, Rejected, type Proposal } from './domain.js';
+import { approval, archiveSelection, Rejected, request, type Proposal } from './domain.js';
 import { LineInbox, lineActionData, lineActionPrefix, type LineEventKey, type LineInboxEvent } from './line-inbox.js';
 
 const command = z.discriminatedUnion('kind', [
@@ -13,7 +13,7 @@ const command = z.discriminatedUnion('kind', [
 ]);
 type Command = z.infer<typeof command>;
 
-type Channel = {
+export type LineChannel = {
   destination: string;
   providerId: string;
   actorsByLineUserId: ReadonlyMap<string, string>;
@@ -26,12 +26,13 @@ function requestId(key: LineEventKey): string {
 export class LineCaseActions {
   readonly inbox: LineInbox;
   private readonly cases: CaseService;
-  private readonly channel: Channel;
+  private readonly channel: LineChannel;
 
-  constructor(private readonly db: DatabaseSync, channel: Channel, now = Date.now) {
+  constructor(private readonly db: DatabaseSync, channel: LineChannel, now = Date.now,
+    private readonly assertCurrent?: () => void) {
     this.channel = { ...channel, actorsByLineUserId: new Map(channel.actorsByLineUserId) };
     this.inbox = new LineInbox(db);
-    this.cases = new CaseService(db, now);
+    this.cases = new CaseService(db, now, assertCurrent);
     db.exec(`
       CREATE TABLE IF NOT EXISTS line_case_actions (
         data TEXT PRIMARY KEY, destination TEXT NOT NULL, providerId TEXT NOT NULL,
@@ -52,17 +53,27 @@ export class LineCaseActions {
   private button(event: LineInboxEvent, action: Command) {
     const scope = [event.destination, event.providerId, event.userId, event.actorId, JSON.stringify(action)] as const;
     const token = lineActionPrefix + randomBytes(16).toString('hex');
-    this.db.prepare(`
-      INSERT INTO line_case_actions (destination,providerId,userId,actorId,command,data) VALUES (?,?,?,?,?,?)
-      ON CONFLICT (destination,providerId,userId,actorId,command) DO NOTHING
-    `).run(...scope, token);
-    const row = this.db.prepare(`
-      SELECT data FROM line_case_actions WHERE destination=? AND providerId=? AND userId=? AND actorId=? AND command=?
-    `).get(...scope);
+    this.db.exec('BEGIN IMMEDIATE');
+    let data: string;
+    try {
+      this.assertCurrent?.();
+      this.db.prepare(`
+        INSERT INTO line_case_actions (destination,providerId,userId,actorId,command,data) VALUES (?,?,?,?,?,?)
+        ON CONFLICT (destination,providerId,userId,actorId,command) DO NOTHING
+      `).run(...scope, token);
+      const row = this.db.prepare(`
+        SELECT data FROM line_case_actions WHERE destination=? AND providerId=? AND userId=? AND actorId=? AND command=?
+      `).get(...scope);
+      data = lineActionData.parse(row?.data);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
     return {
       type: 'postback' as const,
       label: action.kind === 'select' ? '選擇此案件與來源' : '批准歸檔',
-      data: lineActionData.parse(row?.data),
+      data,
     };
   }
 
@@ -70,13 +81,20 @@ export class LineCaseActions {
     return this.button(event, { kind: 'approve', proposalId: proposal.proposalId, revision: proposal.revision });
   }
 
-  async processText(key: LineEventKey, model: Exclude<LanguageModel, string>) {
+  async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
     const event = this.requireEvent(this.inbox.text(key));
-    const result = await assess(this.cases, { actorId: event.actorId, eventId: requestId(event), prompt: event.text }, model);
+    const input = { actorId: event.actorId, eventId: requestId(event), prompt: event.text };
+    const result = model === undefined ? this.restoreText(input) : await assess(this.cases, input, model);
     if (result.kind === 'pending') return { ...result, button: this.approvalButton(event, result.proposal) };
     if (result.kind !== 'ask' || !result.archiveCandidate) return result;
     return { ...result, button: this.button(event, { kind: 'select', requestEventId: result.requestEventId,
       revision: result.revision, ...result.archiveCandidate }) };
+  }
+
+  private restoreText(input: z.input<typeof request>) {
+    const parsed = request.safeParse(input);
+    const saved = parsed.success ? this.cases.begin(parsed.data) : undefined;
+    return { ...(saved ?? { kind: 'unfinished' as const }), trace: [] };
   }
 
   processPostback(key: LineEventKey) {
