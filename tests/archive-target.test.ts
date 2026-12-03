@@ -26,11 +26,11 @@ for (const [label, checks] of Object.entries({
   });
 }
 
-test('重複核對同一份資料仍可建立原定提案', async t => {
+test('重複核對同一份資料仍只保存一個選案候選', async t => {
   const { service } = setup(t);
   const result = await assess(service, turn, script(read(), step(target('case-a'), target('case-a')), suggest()));
-  assert.equal(result.kind, 'pending');
-  assert.equal(result.proposal.sourceId, 'source-a');
+  assert.equal(result.kind, 'ask');
+  assert.equal(result.archiveCandidate?.sourceId, 'source-a');
 });
 
 test('同一案件選兩份不同來源時，補問要歸檔哪份', async t => {
@@ -126,7 +126,6 @@ test('服務核對實際讀取的來源，限制本事件、操作者、訊息�
   for (const hidden of ['case-private', 'missing']) {
     assert.throws(() => service.checkArchiveTarget(input, seen, caseId.parse(hidden)), { message: '目標案件無法使用' });
   }
-  assert.throws(() => service.propose(input, seen, caseId.parse('case-b'), '跨案'), Rejected);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
 });
@@ -137,14 +136,14 @@ for (const [label, change] of Object.entries({
   '案件權限': "DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'",
   '來源所屬案件': "UPDATE sources SET caseId='case-b', version=version+1 WHERE sourceId='source-a'",
 })) {
-  test(label + '變更後不能再核對，也不能以先前核對結果建立提案', t => {
+  test(label + '變更後不能再核對，也不能以先前核對結果保存候選', t => {
     const { service, db } = setup(t);
     const input = request.parse(turn);
     const seen = service.readSource(input, sourceId.parse('source-a'));
     assert.equal(service.checkArchiveTarget(input, seen, seen.caseId).kind, 'ready');
     db.exec(change);
     assert.throws(() => service.checkArchiveTarget(input, seen, seen.caseId), Rejected);
-    assert.throws(() => service.propose(input, seen, seen.caseId, '原提案'), Rejected);
+    assert.throws(() => service.saveAsk(input, { kind: 'selection-required', observed: seen }), Rejected);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
   });
 }

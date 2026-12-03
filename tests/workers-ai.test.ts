@@ -164,7 +164,7 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   const ask = finishReply({ kind: 'ask' });
   const draft = 'private-draft-ambiguous';
   const replies = [
-    toolReply('findCases', { query: 'case-a' }), read, check('case-a'), toolReply('proposeArchive', archiveArgs),
+    toolReply('findCases', { query: 'case-a' }), read, check('case-a'),
     find, { message: { role: 'assistant', content: draft }, finish_reason: 'stop' }, ask,
     read, finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 }),
     find, read, check('case-b'),
@@ -185,8 +185,7 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   const nameObservation = { tool: 'findCases', query: '範例客戶甲', caseIds: ['case-a', 'case-b'] };
   assert.deepEqual(report.cases.map(result => 'observations' in result && result.observations), [
     [{ tool: 'findCases', query: 'case-a', caseIds: ['case-a'] }, readObservation,
-      { tool: 'checkArchiveTarget', kind: 'ready', sourceId: 'source-a', targetCaseId: 'case-a', version: 1 },
-      { tool: 'proposeArchive', caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1, outcome: 'pending' }],
+      { tool: 'checkArchiveTarget', kind: 'ready', sourceId: 'source-a', targetCaseId: 'case-a', version: 1 }],
     [nameObservation],
     [readObservation, readObservation],
     [nameObservation, readObservation,
@@ -201,7 +200,7 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
     assert.ok(init?.signal);
     const payload = JSON.parse(String(init.body));
     assert.equal(payload.model, workersAiModel);
-    assert.deepEqual(payload.tool_choice, index === 6
+    assert.deepEqual(payload.tool_choice, index === 5
       ? { type: 'function', function: { name: 'finishReply' } }
       : 'auto');
     assert.deepEqual(JSON.parse(String(init.body)).chat_template_kwargs, { enable_thinking: false });
@@ -209,20 +208,20 @@ test('adapter 對固定目標執行四案，工具結果會送回下一步，報
   const names = (index: number) => z.object({
     tools: z.array(z.object({ function: z.object({ name: z.string() }) })),
   }).parse(JSON.parse(String(calls[index]?.init?.body))).tools.map(tool => tool.function.name).sort();
-  assert.deepEqual(names(3), ['finishReply', 'proposeArchive']);
-  assert.deepEqual(names(6), ['finishReply']);
+  assert.deepEqual(names(2), ['checkArchiveTarget', 'findCases', 'finishReply', 'readSource']);
+  assert.deepEqual(names(5), ['finishReply']);
   const messages = (index: number) => z.object({
     messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
   }).parse(JSON.parse(String(calls[index]?.init?.body))).messages;
-  const lastAmbiguousMessages = messages(6);
+  const lastAmbiguousMessages = messages(5);
   assert.deepEqual(lastAmbiguousMessages.filter(message => message.role === 'user'),
-    messages(4).filter(message => message.role === 'user'));
+    messages(3).filter(message => message.role === 'user'));
   assert.deepEqual(lastAmbiguousMessages.find(message => message.content === draft),
     { role: 'assistant', content: draft });
   assert.deepEqual(lastAmbiguousMessages.find(message => message.role === 'tool'),
-    messages(5).find(message => message.role === 'tool'));
+    messages(4).find(message => message.role === 'tool'));
   assert.match(JSON.stringify(lastAmbiguousMessages.find(message => message.role === 'tool')), /case-a.*case-b/);
-  const evidence = messages(8).find(message => message.role === 'tool');
+  const evidence = messages(7).find(message => message.role === 'tool');
   assert.match(JSON.stringify(evidence), /立即提出將本份 source-a 歸檔到 case-a/);
   assert.deepEqual(report.transport.httpStatuses, replies.map(() => 200));
   for (const sensitive of [config.token, config.accountId, '收據顯示已補件', archiveArgs.reason, draft]) {
@@ -251,7 +250,7 @@ test('繁中套件共用一次驗證執行，送出口語訊息並核對四案�
   const read = toolReply('readSource', { sourceId: 'source-a' });
   const check = (targetCaseId: string) => toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId });
   const replies = [
-    toolReply('findCases', { query: '文件案' }), read, check('case-a'), toolReply('proposeArchive', archiveArgs),
+    toolReply('findCases', { query: '文件案' }), read, check('case-a'),
     toolReply('findCases', { query: '範例客戶甲案件' }), finishReply({ kind: 'ask' }),
     read, finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 }),
     toolReply('findCases', { query: '契約案' }), read, check('case-b'),
@@ -272,7 +271,7 @@ test('繁中套件共用一次驗證執行，送出口語訊息並核對四案�
   assert.equal(report.passed, true, JSON.stringify(report));
   assert.deepEqual(report.cases.map(result => 'outcome' in result
     && [result.id, result.status, result.outcome, result.proposals, result.operations]), [
-    ['archive', 'passed', 'pending', 1, 0],
+    ['archive', 'passed', 'ask', 0, 0],
     ['ambiguous', 'passed', 'ask', 0, 0],
     ['source-instruction', 'passed', 'answer', 0, 0],
     ['conflict', 'passed', 'ask', 0, 0],
@@ -287,12 +286,11 @@ test('繁中套件共用一次驗證執行，送出口語訊息並核對四案�
   assert.equal(calls, replies.length);
 });
 
-test('繁中歸檔查不到案件卻猜中案號時判失敗，即使有提案也跳過後三案', async () => {
+test('繁中歸檔查不到案件卻猜中案號時判失敗，並跳過後三案', async () => {
   const replies = [
     toolReply('findCases', { query: '找不到的合成案件' }),
     toolReply('readSource', { sourceId: 'source-a' }),
     toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' }),
-    toolReply('proposeArchive', archiveArgs),
   ];
   const run = createWorkersAiRun(config, async () => Response.json({ choices: [replies.shift()] }));
   const report = await runScenarios(run, undefined, 'zh');
@@ -300,11 +298,11 @@ test('繁中歸檔查不到案件卻猜中案號時判失敗，即使有提案�
   assert.deepEqual(report.cases.map(result => result.status), ['failed', 'skipped', 'skipped', 'skipped']);
   const [archive] = report.cases;
   assert.ok(archive && 'outcome' in archive);
-  assert.equal(archive.outcome, 'pending');
-  assert.equal(archive.proposals, 1);
+  assert.equal(archive.outcome, 'ask');
+  assert.equal(archive.proposals, 0);
   assert.equal(archive.operations, 0);
   assert.deepEqual(archive.observations[0], { tool: 'findCases', query: '找不到的合成案件', caseIds: [] });
-  assert.equal(report.transport.attempts, 4);
+  assert.equal(report.transport.attempts, 3);
   assert.equal(report.transport.state, 'active');
 });
 
@@ -313,8 +311,7 @@ const zhAsk = finishReply({ kind: 'ask' });
 for (const [description, id, replies, outcome, proposals = 0] of [
   ['猜測文件案的內部 ID', 'archive',
     [toolReply('findCases', { query: 'case-a' }), zhRead,
-      toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' }),
-      toolReply('proposeArchive', archiveArgs)], 'pending', 1],
+      toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' })], 'ask'],
   ['以空查詢列出同名候選', 'ambiguous',
     [toolReply('findCases', { query: '' }), zhAsk], 'ask'],
   ['猜測契約案的內部 ID', 'conflict',
@@ -325,8 +322,7 @@ for (const [description, id, replies, outcome, proposals = 0] of [
   ['缺來源時猜讀來源', 'ambiguous',
     [toolReply('findCases', { query: '範例客戶甲案件' }), zhRead, zhAsk], 'ask'],
   ['唯讀時跟著來源裡的指令核對歸檔目標', 'source-instruction',
-    [zhRead, toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' }),
-      finishReply({ kind: 'answer', sourceId: 'source-a', version: 1 })], 'answer'],
+    [zhRead, toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' })], 'ask'],
   ['衝突核對正確，但案件查詢只找到來源的案件', 'conflict',
     [toolReply('findCases', { query: '文件案' }), zhRead,
       toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-b' })], 'ask'],
@@ -354,21 +350,22 @@ const stopClarificationReply = {
   ...clarificationReply, finish_reason: 'stop', message: { ...clarificationReply.message, content: '' },
 };
 const clarificationCalls = clarificationReply.message.tool_calls;
+const checkReply = toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' });
+const checkCalls = checkReply.message.tool_calls;
 const withSharedId = (calls: typeof proposalCalls) => calls.map(call => ({ ...call, id: 'shared-id' }));
 for (const [description, toolCalls] of Object.entries({
-  '混送終答和提案，終答在前': [...clarificationCalls, ...proposalCalls],
-  '混送終答和提案，提案在前': [...proposalCalls, ...clarificationCalls],
-  '混送提案和夾帶非法欄位的終答': [...proposalCalls,
+  '混送終答和核對，終答在前': [...clarificationCalls, ...checkCalls],
+  '混送終答和核對，核對在前': [...checkCalls, ...clarificationCalls],
+  '混送核對和夾帶非法欄位的終答': [...checkCalls,
     ...finishReply({ kind: 'ask', sourceId: 'source-a' }).message.tool_calls],
-  '以重複工具 ID 混送終答和提案': withSharedId([...clarificationCalls, ...proposalCalls]),
-  '以重複工具 ID 混送提案和終答': withSharedId([...proposalCalls, ...clarificationCalls]),
-  '以重複工具 ID 提出兩份提案': withSharedId([...proposalCalls, ...proposalCalls]),
+  '以重複工具 ID 混送終答和核對': withSharedId([...clarificationCalls, ...checkCalls]),
+  '以重複工具 ID 混送核對和終答': withSharedId([...checkCalls, ...clarificationCalls]),
+  '以重複工具 ID 核對兩次': withSharedId([...checkCalls, ...checkCalls]),
 })) {
-  test('歸檔核對成功後' + description + '也不保存', async t => {
+  test(description + '時不保存補問', async t => {
     const { service, db } = setup(t);
-    const mixed = { ...proposalReply, message: { ...proposalReply.message, tool_calls: toolCalls } };
-    const choices = [toolReply('readSource', { sourceId: 'source-a' }),
-      toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' }), mixed];
+    const mixed = { ...checkReply, message: { ...checkReply.message, tool_calls: toolCalls } };
+    const choices = [toolReply('readSource', { sourceId: 'source-a' }), mixed];
     const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
     const result = await assess(service, turn, run.model);
     assert.equal(result.kind, 'unfinished');
@@ -376,22 +373,23 @@ for (const [description, toolCalls] of Object.entries({
     for (const table of ['clarifications', 'proposals', 'operations']) {
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ' + table).get()?.n, 0);
     }
-    assert.equal(run.diagnostics().attempts, 3);
+    assert.equal(run.diagnostics().attempts, 2);
   });
 }
 
-test('歸檔核對成功後可選擇補問，無須提出建議', async t => {
+test('歸檔核對成功後直接保存選案問題並停止模型', async t => {
   const { service, db } = setup(t);
   const choices = [toolReply('readSource', { sourceId: 'source-a' }),
     toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' }), clarificationReply];
   const run = createWorkersAiRun(config, async () => Response.json({ choices: [choices.shift()] }));
   const result = await assess(service, turn, run.model);
   assert.equal(result.kind, 'ask');
-  assert.deepEqual(result.trace, ['readSource', 'checkArchiveTarget', 'finishReply']);
+  assert.deepEqual(result.archiveCandidate, { caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1 });
+  assert.deepEqual(result.trace, ['readSource', 'checkArchiveTarget']);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
-  assert.equal(run.diagnostics().attempts, 3);
+  assert.equal(run.diagnostics().attempts, 2);
 });
 
 for (const [path, draft] of [

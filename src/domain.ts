@@ -33,6 +33,7 @@ export const archiveSelection = z.strictObject({
 
 export type Ask = {
   kind: 'ask'; question: string; requestEventId: EventId; revision: 1; expiresAt: number;
+  archiveCandidate?: { caseId: CaseId; sourceId: SourceId; sourceVersion: number };
 };
 
 const op = z.object({ operationKey });

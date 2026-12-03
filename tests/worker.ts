@@ -8,12 +8,12 @@ const job = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('approve'), file: z.string(), click: approval }),
   z.object({ kind: z.literal('select'), file: z.string(), selection: archiveSelection }),
   z.object({ kind: z.literal('ask'), file: z.string(), turn: request }),
-  z.object({ kind: z.literal('propose'), file: z.string(), turn: request }),
+  z.object({ kind: z.literal('checked-ask'), file: z.string(), turn: request }),
   z.object({ kind: z.literal('crash'), file: z.string(), key: operationKey, receiptFile: z.string() }),
 ]).parse(JSON.parse(process.argv[2] ?? 'null'));
 const db = new DatabaseSync(job.file);
 const service = new CaseService(db, () => 100_000);
-const observed = job.kind === 'propose' ? service.readSource(job.turn, sourceId.parse('source-a')) : undefined;
+const observed = job.kind === 'checked-ask' ? service.readSource(job.turn, sourceId.parse('source-a')) : undefined;
 process.once('message', async () => {
   if (job.kind === 'crash') {
     await service.dispatch(job.key, async request => {
@@ -27,9 +27,9 @@ process.once('message', async () => {
       case 'approve': process.send?.(service.approve(job.click)); break;
       case 'select': process.send?.(service.selectArchive(job.selection)); break;
       case 'ask': process.send?.(service.saveAsk(job.turn, { kind: 'missing-context' })); break;
-      case 'propose':
+      case 'checked-ask':
         if (!observed) throw new Error('缺少測試來源');
-        process.send?.({ kind: 'pending', proposal: service.propose(job.turn, observed, observed.caseId, '競爭提案') });
+        process.send?.(service.saveAsk(job.turn, { kind: 'selection-required', observed }));
         break;
     }
   } catch (error) {

@@ -5,7 +5,7 @@ import {
 import { z } from 'zod';
 import { CaseService } from './case-service.js';
 import {
-  caseId, Rejected, request, sourceId, version, type Ask, type CaseId, type Operation, type Proposal, type Source,
+  caseId, Rejected, request, sourceId, version, type Ask, type Operation, type Proposal, type Source,
   type SourceId,
 } from './domain.js';
 
@@ -49,10 +49,9 @@ type Assessment =
 
 type ArchiveState =
   | { kind: 'unchecked' }
-  | { kind: 'ready'; observed: Source; targetCaseId: CaseId; checkedAt: number }
+  | { kind: 'selection-required'; observed: Source }
   | { kind: 'case-mismatch'; observed: Source; mismatch: Extract<ReturnType<CaseService['checkArchiveTarget']>, { kind: 'case-mismatch' }> }
-  | { kind: 'changed-selection' }
-  | { kind: 'proposed'; proposal: Proposal };
+  | { kind: 'changed-selection' };
 
 export async function assess(
   service: CaseService,
@@ -63,7 +62,6 @@ export async function assess(
   const reads = new Map<SourceId, Source>();
   const nextReads = new Map<SourceId, Source>();
   const turnState: { archive: ArchiveState } = { archive: { kind: 'unchecked' } };
-  let stepNumber = 0;
   let invalidToolBatch = false;
   const abortSignal = AbortSignal.timeout(15_000);
   const onLanguageModelCallEnd: OnLanguageModelCallEndCallback = ({ content }) => {
@@ -87,26 +85,17 @@ export async function assess(
         '歸檔請求有案件 ID 或名稱時，第一步呼叫 findCases。query 填指定的完整案件 ID，只有名稱就填名稱片段。即使缺少來源 ID，也先查案件。',
         '看過查詢結果後，如果仍無法確定是哪一案，或缺少要讀取的來源 ID，就補問。不可猜測案件或來源 ID。',
         '只有使用者明確要求歸檔且來源與目標都已指定時，讀取來源，再呼叫 checkArchiveTarget。targetCaseId 填使用者指定的目標案件，即使與來源的 caseId 不同也要送交核對，不可改用來源案件。',
-        '核對得到 ready 才呼叫 proposeArchive。核對得到 case-mismatch 或 changed-selection 時，由系統補問。提案成功後停止。',
+        '呼叫 checkArchiveTarget 後，由系統向使用者確認案件與來源。選案後才會建立歸檔提案。',
         '需要使用者釐清時，單獨呼叫 finishReply，reply 填 {"kind":"ask"}。回答來源內容時也單獨呼叫 finishReply，reply 填 {"kind":"answer","sourceId":"來源 ID","version":1}，使用實際讀取的 ID 和整數版本。呼叫工具時不附文字。',
     ].join('\n');
     const result = await generateText({
       ...modelOptions, system, toolChoice: 'auto',
       prompt: turn.prompt,
       stopWhen: [isStepCount(maxSteps), ({ steps }) => invalidToolBatch || steps.some(toolFailure)
-        || (turnState.archive.kind !== 'unchecked' && turnState.archive.kind !== 'ready')],
-      prepareStep: step => {
-        stepNumber = step.stepNumber;
+        || turnState.archive.kind !== 'unchecked'],
+      prepareStep: () => {
         for (const [id, document] of nextReads) reads.set(id, document);
         nextReads.clear();
-        switch (turnState.archive.kind) {
-          case 'unchecked':
-            return { activeTools: ['findCases', 'readSource', 'checkArchiveTarget', 'finishReply'] };
-          case 'ready':
-            return { activeTools: ['proposeArchive', 'finishReply'] };
-          default:
-            return { activeTools: [] };
-        }
       },
       tools: {
         findCases: tool({
@@ -129,7 +118,6 @@ export async function assess(
           inputSchema: z.strictObject({ sourceId, targetCaseId: caseId }),
           execute: ({ sourceId: id, targetCaseId }) => {
             const archive = turnState.archive;
-            if (archive.kind === 'proposed') throw new Rejected('本次已提出歸檔提案');
             const observed = reads.get(id);
             if (!observed) throw new Rejected('必須先讀取來源再核對案件');
             const result = service.checkArchiveTarget(turn, observed, targetCaseId);
@@ -137,27 +125,12 @@ export async function assess(
             if (archive.kind === 'changed-selection') return archive;
             if (result.kind === 'case-mismatch') {
               turnState.archive = { kind: 'case-mismatch', observed, mismatch: result };
-            } else if (archive.kind === 'ready' && (archive.observed !== observed || archive.targetCaseId !== targetCaseId)) {
+            } else if (archive.kind === 'selection-required' && archive.observed !== observed) {
               return turnState.archive = { kind: 'changed-selection' };
             } else if (archive.kind === 'unchecked') {
-              turnState.archive = { kind: 'ready', observed, targetCaseId: result.targetCaseId, checkedAt: stepNumber };
+              turnState.archive = { kind: 'selection-required', observed };
             }
             return result;
-          },
-        }),
-        proposeArchive: tool({
-          description: '以核對成功的來源與案件提出待人工確認的歸檔建議，只填寫理由。',
-          inputSchema: z.strictObject({ reason: z.string().trim().min(1).max(500) }),
-          execute: ({ reason }) => {
-            if (invalidToolBatch) throw new Rejected('工具呼叫識別碼重複，或終答與其他工具同時呼叫');
-            const archive = turnState.archive;
-            if (archive.kind !== 'proposed' && (archive.kind !== 'ready' || archive.checkedAt >= stepNumber)) {
-              throw new Rejected('先前步驟尚未完成歸檔案件核對');
-            }
-            const proposal = archive.kind === 'proposed' ? archive.proposal
-              : service.propose(turn, archive.observed, archive.targetCaseId, reason);
-            turnState.archive = { kind: 'proposed', proposal };
-            return { proposalId: proposal.proposalId, revision: proposal.revision, status: '待確認' };
           },
         }),
         finishReply,
@@ -175,7 +148,7 @@ export async function assess(
       if (failure) return unfinished(failure);
     }
     const archive = turnState.archive;
-    if (archive.kind === 'case-mismatch' || archive.kind === 'changed-selection') {
+    if (archive.kind !== 'unchecked') {
       abortSignal.throwIfAborted();
       const evidence = archive.kind === 'case-mismatch'
         ? { kind: archive.kind, observed: archive.observed, targetCaseId: archive.mismatch.targetCaseId }

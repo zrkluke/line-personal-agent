@@ -24,22 +24,21 @@ test('核對歸檔案件前，模型拿不到提案工具', async t => {
   }
 });
 
-test('實際 SDK 將受限工具結果帶進下一步，收到提案即停止', async t => {
+test('實際 SDK 帶入工具結果，但模型替同一客戶選第一案時只能補問', async t => {
   const { service, db } = setup(t);
-  const model = script(find(), read(), check(), step(call('proposeArchive', archiveArgs),
-    call('proposeArchive', { ...archiveArgs, reason: '後來的理由' })), suggest());
-  const result = await assess(service, turn, model);
-  assert.equal(result.kind, 'pending');
-  assert.equal(result.proposal.reason, archiveArgs.reason);
-  assert.deepEqual(result.trace, ['findCases', 'readSource', 'checkArchiveTarget', 'proposeArchive', 'proposeArchive']);
-  assert.equal(model.doGenerateCalls.length, 4);
-  assert.deepEqual(model.doGenerateCalls[3]?.tools?.map(tool => tool.name).sort(), ['finishReply', 'proposeArchive']);
+  const model = script(find(), read(), check(), suggest());
+  const result = await assess(service, { ...turn, prompt: '幫我確認範例客戶甲的 source-a 寫了什麼。' }, model);
+  assert.equal(result.kind, 'ask');
+  assert.deepEqual(result.archiveCandidate, { caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1 });
+  assert.deepEqual(result.trace, ['findCases', 'readSource', 'checkArchiveTarget']);
+  assert.equal(model.doGenerateCalls.length, 3);
+  assert.ok(model.doGenerateCalls.every(call => !call.tools?.some(tool => tool.name === 'proposeArchive')));
   assert.deepEqual(nextFindResult(model), [
     { caseId: 'case-a', name: '範例客戶甲・文件案' }, { caseId: 'case-b', name: '範例客戶甲・契約案' },
   ]);
   assert.match(JSON.stringify(model.doGenerateCalls[2]?.prompt), /合成補件提及文件案的收據/);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
 });
 
 test('SDK 可用完整 128 字元案件 ID 查詢，保留 ID 頭尾空白', async t => {
@@ -67,7 +66,7 @@ test('同名案件可補問，同一回合已讀的來源可回答', async t => 
 for (const [name, steps] of Object.entries({
   '未知工具': [step(call('archiveDirectly', archiveArgs))],
   '夾帶身分': [step(call('readSource', { sourceId: 'source-a', actorId: 'lawyer-b' })), suggest()],
-  '夾帶目的地': [read(), check(), step(call('proposeArchive', { ...archiveArgs, destination: 'elsewhere' }))],
+  '夾帶目的地': [read(), step(call('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a', destination: 'elsewhere' }))],
   '其他案件': [read(), check('case-private')],
   '來源無存取權': [step(call('readSource', { sourceId: 'source-extra' }))],
   '來源所屬案件未授權': [step(call('readSource', { sourceId: 'source-private' }))],
@@ -98,7 +97,7 @@ test('模型反覆查詢在五步停止', async t => {
   assert.equal(model.doGenerateCalls.length, 5);
 });
 
-test('收尾步驟算在五步上限內，第五步的提案仍然保存', async t => {
+test('收尾步驟算在五步上限內，第五步核對成功仍會保存選案問題', async t => {
   const { service, db } = setup(t);
   const lateText = script(find(), find(), find(), find(), textStep('請選擇案件。'), askStep());
   assert.equal((await assess(service, turn, lateText)).kind, 'unfinished');
@@ -110,9 +109,11 @@ test('收尾步驟算在五步上限內，第五步的提案仍然保存', async
   assert.equal(question.kind, 'ask');
   assert.equal(lastSlot.doGenerateCalls.length, 5);
 
-  const proposal = script(find(), find(), read(), check(), suggest());
-  assert.equal((await assess(service, { ...turn, eventId: 'proposal' }, proposal)).kind, 'pending');
-  assert.equal(proposal.doGenerateCalls.length, 5);
+  const checked = script(find(), find(), find(), read(), check());
+  const choice = await assess(service, { ...turn, eventId: 'candidate' }, checked);
+  assert.equal(choice.kind, 'ask');
+  assert.ok(choice.archiveCandidate);
+  assert.equal(checked.doGenerateCalls.length, 5);
 });
 
 test('查證與收尾共用同一個十五秒時限，超時後停止且不保存', async t => {
@@ -141,35 +142,35 @@ test('查證與收尾共用同一個十五秒時限，超時後停止且不保�
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 0);
 });
 
-test('只有服務為本次請求讀取的來源物件可建立提案', t => {
+test('只有服務為本次請求讀取的來源物件可保存選案候選', t => {
   const { service, db } = setup(t);
   const original = request.parse(turn);
   const next = request.parse({ ...turn, eventId: 'other-request' });
   const observed = service.readSource(original, sourceId.parse('source-a'));
   const copy = source.parse(JSON.parse(JSON.stringify(observed)));
-  assert.throws(() => service.propose(original, copy, copy.caseId, '合成理由'), Rejected);
-  assert.throws(() => service.propose(next, observed, observed.caseId, '合成理由'), Rejected);
+  assert.throws(() => service.saveAsk(original, { kind: 'selection-required', observed: copy }), Rejected);
+  assert.throws(() => service.saveAsk(next, { kind: 'selection-required', observed }), Rejected);
   assert.equal(Reflect.set(observed, 'version', observed.version + 1), false);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
   const fresh = service.readSource(next, observed.sourceId);
-  const saved = service.propose(next, fresh, fresh.caseId, '合成理由');
-  assert.equal(saved.actorId, next.actorId);
-  assert.equal(saved.sourceVersion, observed.version);
+  const saved = service.saveAsk(next, { kind: 'selection-required', observed: fresh });
+  assert.equal(saved.kind, 'ask');
+  assert.equal(saved.requestEventId, next.eventId);
+  assert.equal(saved.archiveCandidate?.sourceVersion, observed.version);
 });
 
 for (const [name, change] of Object.entries({
   '另一位操作者': { actorId: 'lawyer-b' },
   '不同訊息': { prompt: '另一則合成請求' },
 })) {
-  test('已綁定的事件拒絕' + name + '讀取與建立提案', async t => {
+  test('已綁定的事件拒絕' + name + '讀取與保存選案候選', async t => {
     const { service, db } = setup(t);
     const original = request.parse(turn);
     service.begin(original);
     const observed = service.readSource(original, sourceId.parse('source-a'));
     const other = request.parse({ ...turn, ...change });
     assert.throws(() => service.readSource(other, observed.sourceId), Rejected);
-    assert.throws(() => service.propose(other, { ...observed }, observed.caseId, '合成理由'), Rejected);
-    assert.throws(() => service.propose(other, observed, observed.caseId, '合成理由'), Rejected);
+    assert.throws(() => service.saveAsk(other, { kind: 'selection-required', observed }), Rejected);
     const model = script(read(), check(), suggest());
     assert.equal((await assess(service, other, model)).kind, 'unfinished');
     assert.equal(model.doGenerateCalls.length, 0);

@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { TestContext } from 'node:test';
 import { assess } from '../src/agent.js';
 import { CaseService } from '../src/case-service.js';
-import { check, find, read, script, seed, suggest } from '../examples/synthetic.js';
+import { check, find, read, script, seed } from '../examples/synthetic.js';
 
 export const turn = { actorId: 'lawyer-a', eventId: 'request-1', prompt: '請整理合成補件 source-a。' };
 
@@ -33,7 +33,11 @@ export function setup(t: TestContext) {
 }
 
 export async function propose(service: CaseService, eventId = turn.eventId, actorId = turn.actorId) {
-  const result = await assess(service, { ...turn, eventId, actorId }, script(find(), read(), check(), suggest()));
+  const ask = await assess(service, { ...turn, eventId, actorId }, script(find(), read(), check()));
+  assert.equal(ask.kind, 'ask', JSON.stringify(ask));
+  assert.ok(ask.archiveCandidate);
+  const result = service.selectArchive({ intent: 'propose-archive', actorId, eventId: `choice-${eventId}`,
+    requestEventId: ask.requestEventId, revision: ask.revision, ...ask.archiveCandidate });
   assert.equal(result.kind, 'pending', JSON.stringify(result));
   return result.proposal;
 }

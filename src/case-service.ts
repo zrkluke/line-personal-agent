@@ -14,10 +14,12 @@ const requestBinding = z.tuple([z.literal('request'), actorId, z.string()]);
 const askCause = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('missing-context') }),
   z.strictObject({ kind: z.literal('changed-selection') }),
+  z.strictObject({ kind: z.literal('selection-required'), sourceId, caseId, sourceVersion: version }),
   z.strictObject({ kind: z.literal('case-mismatch'), sourceId, sourceCaseId: caseId, targetCaseId: caseId, sourceVersion: version }),
 ]);
 type AskEvidence =
   | { kind: 'missing-context' | 'changed-selection' }
+  | { kind: 'selection-required'; observed: Source }
   | { kind: 'case-mismatch'; observed: Source; targetCaseId: CaseId };
 const clarification = z.object({
   requestEventId: eventId, cause: z.string().transform(s => askCause.parse(JSON.parse(s))),
@@ -107,8 +109,21 @@ export class CaseService {
   private renderAsk(actor: ActorId, ask: z.infer<typeof clarification>): Ask {
     if (ask.expiresAt <= this.now()) throw new Rejected('補問已過期，請送出新請求');
     const { cause } = ask;
+    const result = { kind: 'ask', requestEventId: ask.requestEventId, revision: 1, expiresAt: ask.expiresAt } as const;
     let question = '請提供案件編號或其他能辨識案件的線索。如要提出歸檔建議，請選擇案件、來源及您看過的來源版本。';
     if (cause.kind === 'changed-selection') question = '本次選了不同的歸檔資料。請確認要歸檔的案件、來源及來源版本。';
+    if (cause.kind === 'selection-required') {
+      const visible = this.db.prepare(`
+        SELECT 1 FROM sources s JOIN source_access a USING(sourceId) JOIN case_access c USING(caseId)
+        WHERE a.actorId=? AND c.actorId=a.actorId AND s.active=1 AND s.sourceId=? AND s.caseId=? AND s.version=?
+      `).get(actor, cause.sourceId, cause.caseId, cause.sourceVersion);
+      if (visible) {
+        const { caseId, sourceId, sourceVersion } = cause;
+        return { ...result, question: `要用案件 ${caseId}、來源 ${sourceId} 第 ${sourceVersion} 版建立歸檔建議嗎？`,
+          archiveCandidate: { caseId, sourceId, sourceVersion } };
+      }
+      question = '原先核對的案件或來源已無法使用，請送出新請求。';
+    }
     if (cause.kind === 'case-mismatch') {
       const visible = this.db.prepare(`
         SELECT 1 FROM sources s JOIN source_access a USING(sourceId) JOIN case_access c USING(caseId)
@@ -117,7 +132,7 @@ export class CaseService {
       `).get(cause.targetCaseId, actor, cause.sourceId, cause.sourceCaseId, cause.sourceVersion);
       if (visible) question = `來源 ${cause.sourceId} 第 ${cause.sourceVersion} 版屬於 ${cause.sourceCaseId}，您指定的目標是 ${cause.targetCaseId}。請確認要歸檔的案件、來源及來源版本。`;
     }
-    return { kind: 'ask', question, requestEventId: ask.requestEventId, revision: 1, expiresAt: ask.expiresAt };
+    return { ...result, question };
   }
 
   saveAsk(input: Request, evidence: AskEvidence) {
@@ -132,6 +147,9 @@ export class CaseService {
         this.requireCaseAccess(input.actorId, evidence.targetCaseId);
         cause = { kind: 'case-mismatch', sourceId: current.sourceId, sourceCaseId: current.caseId,
           sourceVersion: current.version, targetCaseId: evidence.targetCaseId };
+      } else if (evidence.kind === 'selection-required') {
+        const current = this.validateRead(input, evidence.observed);
+        cause = { kind: evidence.kind, caseId: current.caseId, sourceId: current.sourceId, sourceVersion: current.version };
       } else {
         cause = { kind: evidence.kind };
       }
@@ -216,25 +234,6 @@ export class CaseService {
     if (!visible) throw new Rejected('目標案件無法使用');
   }
 
-  propose(input: Request, observed: Source, targetCase: CaseId, reason: string): Proposal {
-    return this.transaction(() => {
-      const current = this.validateRead(input, observed);
-      if (this.getClarification(input.eventId)) throw new Rejected('本請求已補問，請由操作者選擇來源與案件');
-      if (current.caseId !== targetCase) throw new Rejected('案件或來源版本不符');
-      const previous = this.db.prepare('SELECT * FROM proposals WHERE eventId=?').get(input.eventId);
-      if (previous) {
-        const saved = proposal.parse(previous);
-        if (saved.actorId !== input.actorId || saved.caseId !== targetCase ||
-            saved.sourceId !== observed.sourceId || saved.sourceVersion !== observed.version) {
-          throw new Rejected('本事件已綁定另一份提案');
-        }
-        this.validateSnapshot(saved);
-        return saved;
-      }
-      return this.insertProposal(input, current, reason);
-    });
-  }
-
   private insertProposal(input: Request, current: Source, reason: string) {
     const target = this.db.prepare('SELECT destination FROM cases WHERE caseId=?').get(current.caseId);
     const destination = z.object({ destination: z.string().min(1).max(128) }).parse(target).destination;
@@ -280,6 +279,11 @@ export class CaseService {
         if (owner !== input.actorId) throw new Rejected('無法回應此補問');
         if (ask.selectionEventId) throw new Rejected('補問已有選擇');
         if (ask.expiresAt <= this.now()) throw new Rejected('補問已過期，請送出新請求');
+        const { cause } = ask;
+        if (cause.kind === 'selection-required' && (cause.caseId !== input.caseId
+          || cause.sourceId !== input.sourceId || cause.sourceVersion !== input.sourceVersion)) {
+          throw new Rejected('選擇與本次核對的案件或來源不符，請送出新請求');
+        }
         const current = this.lookupSource(owner, input.sourceId);
         if (current.caseId !== input.caseId || current.version !== input.sourceVersion) {
           throw new Rejected('案件或來源版本不符');

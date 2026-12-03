@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import test, { type TestContext } from 'node:test';
 import { MockLanguageModelV4 } from 'ai/test';
-import { askStep, check, find, finishReply, read, script, suggest, textStep } from '../examples/synthetic.js';
+import { askStep, check, find, finishReply, read, script, textStep } from '../examples/synthetic.js';
 import { assess } from '../src/agent.js';
 import type { CaseService } from '../src/case-service.js';
 import { caseId, Rejected, request, sourceId, type Archive } from '../src/domain.js';
@@ -19,6 +19,41 @@ async function conflict(service: CaseService) {
   assert.match(result.question, /source-a.*case-a.*case-b/);
   return result;
 }
+
+test('案件相符仍要選擇，重啟後只能採用原候選，選擇本身不會批准', async t => {
+  const first = setup(t);
+  first.db.exec("INSERT INTO source_access VALUES ('lawyer-a', 'source-extra')");
+  const ask = await assess(first.service, turn, script(find(), read(), check()));
+  assert.equal(ask.kind, 'ask');
+  assert.deepEqual(ask.archiveCandidate, { caseId: 'case-a', sourceId: 'source-a', sourceVersion: 1 });
+  first.close();
+  const { service, db } = first.connect();
+  assert.deepEqual(await assess(service, turn, script()), { ...ask, trace: [] });
+  assert.throws(() => service.selectArchive({ ...selection, eventId: 'different-source', sourceId: 'source-extra' }), /本次核對/);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
+  const picked = service.selectArchive(selection);
+  assert.equal(picked.kind, 'pending');
+  assert.deepEqual(service.selectArchive(selection), picked);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
+  const approved = service.approve(click(picked.proposal));
+  const completed = await service.dispatch(approved.operationKey, async () => ({ state: 'succeeded', receipt: 'fake-drive' }));
+  assert.equal(completed.state, 'succeeded');
+});
+
+test('候選來源改版後隱藏候選，原選擇或自行更新版本都無法建立提案', async t => {
+  const { service, db } = setup(t);
+  const ask = await assess(service, turn, script(read(), check()));
+  assert.equal(ask.kind, 'ask');
+  assert.ok(ask.archiveCandidate);
+  db.exec("UPDATE sources SET version=2 WHERE sourceId='source-a'");
+  const replay = await assess(service, turn, script());
+  assert.equal(replay.kind, 'ask');
+  assert.equal(replay.archiveCandidate, undefined);
+  assert.doesNotMatch(replay.question, /source-a|case-a/);
+  assert.throws(() => service.selectArchive(selection), Rejected);
+  assert.throws(() => service.selectArchive({ ...selection, eventId: 'changed-version', sourceVersion: 2 }), Rejected);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
+});
 
 test('重開資料庫恢復衝突補問，選錯案件後可用新事件更正，批准才會模擬歸檔', async t => {
   const first = setup(t);
@@ -172,25 +207,25 @@ test('衝突補問不能保存偽造、跨請求、失效或不可見的來源�
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 0);
 });
 
-test('已在模型中核對的提案，另一連線保存補問後也不能繞過人工選擇', async t => {
+test('另一連線先保存補問時，模型核對後取回既有補問', async t => {
   const first = setup(t);
   const second = first.connect();
-  const atProposal = Promise.withResolvers<void>();
+  const atCheck = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const steps = [read(), check()];
+  const steps = [read()];
   const model = new MockLanguageModelV4({ doGenerate: async () => {
     const next = steps.shift();
     if (next) return next;
-    atProposal.resolve();
+    atCheck.resolve();
     await release.promise;
-    return suggest();
+    return check();
   } });
   const running = assess(first.service, turn, model);
-  await atProposal.promise;
+  await atCheck.promise;
   const ask = second.service.saveAsk(request.parse(turn), { kind: 'missing-context' });
   release.resolve();
   const result = await running;
-  assert.deepEqual(result, { ...ask, trace: ['readSource', 'checkArchiveTarget', 'proposeArchive'] });
+  assert.deepEqual(result, { ...ask, trace: ['readSource', 'checkArchiveTarget'] });
   assert.equal(first.db.prepare('SELECT COUNT(*) AS n FROM proposals').get()?.n, 0);
 });
 
@@ -268,7 +303,7 @@ test('提案先提交後，遲到的補問會取回原提案', async t => {
   const second = first.connect();
   const saved = await propose(first.service);
   assert.deepEqual(second.service.saveAsk(request.parse(turn), { kind: 'missing-context' }), { kind: 'pending', proposal: saved });
-  assert.equal(first.db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 0);
+  assert.equal(first.db.prepare('SELECT COUNT(*) AS n FROM clarifications').get()?.n, 1);
 });
 
 test('既有資料庫加建補問表後仍可讀出原批准與收據', async t => {
@@ -308,12 +343,11 @@ test('兩個行程同時選擇不同來源，只採用一個事件', { timeout: 
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operations').get()?.n, 0);
 });
 
-test('兩個行程同時補問與直接提案，最先提交的結果具有唯一效力', { timeout: 30_000 }, async t => {
+test('兩個行程同時保存補問，最先提交的結果具有唯一效力', { timeout: 30_000 }, async t => {
   const { db, service, file } = setup(t);
-  const [ask, proposal] = await race(t, ['ask', 'propose'].map(kind => ({ kind, file, turn })));
+  const [ask, checkedAsk] = await race(t, ['ask', 'checked-ask'].map(kind => ({ kind, file, turn })));
   const saved = service.begin(request.parse(turn));
   assert.deepEqual(saved, ask);
-  if (ask.kind === 'ask') assert.equal(proposal.kind, 'rejected');
-  else assert.deepEqual(proposal, saved);
+  assert.deepEqual(checkedAsk, saved);
   assert.equal(db.prepare('SELECT (SELECT COUNT(*) FROM proposals)+(SELECT COUNT(*) FROM clarifications) AS n').get()?.n, 1);
 });
