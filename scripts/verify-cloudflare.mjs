@@ -160,6 +160,21 @@ function lineRequests() {
   return [...runtime.diagnostics.matchAll(/^TEST_LINE_REPLY (.+)$/gm)].map(([, body]) => JSON.parse(body));
 }
 
+function lineMessagesFor(id) {
+  return lineRequests().find(request => request.replyToken === 'fixture-reply-' + id)?.messages ?? [];
+}
+
+function pickCards(id) {
+  const flex = lineMessagesFor(id)[1];
+  assert.equal(flex?.type, 'flex', `expected Flex cards for ${id}`);
+  const cards = flex.contents.type === 'bubble' ? [flex.contents] : flex.contents.contents;
+  return cards.map(card => ({
+    title: card.body.contents[0].text,
+    detail: card.body.contents[1]?.text,
+    action: card.footer.contents[0].action,
+  }));
+}
+
 function driveUploads() {
   return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_UPLOAD (.+)$/gm)].map(([, body]) => JSON.parse(body));
 }
@@ -770,13 +785,15 @@ const config :Workerd.Config = (
   assert.deepEqual(driveRefreshes(), []);
   assert.deepEqual(draft(stagedFile, 'missing-file'), { kind: 'attachment-unavailable' });
   assert.deepEqual(draft(stagedFile, 'oversized-file'), { kind: 'attachment-unavailable' });
-  const choices = lineRequests().find(request => request.replyToken === 'fixture-reply-archive-file')?.messages[0];
+  const [choices] = lineMessagesFor('archive-file');
   assert.match(choices?.text, /合成附件\.pdf/);
-  assert.match(choices?.text, /合成案件甲（case-a）[\s\S]*合成案件乙（case-b）/);
-  assert.doesNotMatch(choices?.text, /case-private/);
-  const choiceActions = choices?.quickReply?.items.map(item => item.action);
-  assert.equal(choiceActions?.length, 2);
-  console.log('PASS a signed LINE file is staged before blocked model work and only authorized cases are shown');
+  assert.doesNotMatch(choices.text, /選擇案件 \d|case-[ab]/);
+  assert.equal(choices.quickReply, undefined);
+  const choiceCards = pickCards('archive-file');
+  assert.deepEqual(choiceCards.map(({ title, detail, action }) => [title, detail, action.label]), [
+    ['合成案件甲', '案號 case-a', '選這案'], ['合成案件甲', '案號 case-b', '選這案'],
+  ]);
+  console.log('PASS a signed LINE file is staged before blocked model work and rendered as authorized case cards');
   await stop();
 
   await start('attachment-api.capnp', attachmentState);
@@ -790,7 +807,7 @@ const config :Workerd.Config = (
     }
     return result;
   }
-  const chooseFileCase = choiceActions[1].data;
+  const chooseFileCase = choiceCards[1].action.data;
   const selection = await attachmentAction(drivePostback('file-wrong-user', chooseFileCase, synthetic.otherUser),
     drivePostback('file-choose', chooseFileCase));
   assert.deepEqual(draft(selection, 'file-wrong-user'), { kind: 'unfinished' });
@@ -830,8 +847,7 @@ const config :Workerd.Config = (
   const withdrawnFile = fileEvent('withdrawn-file');
   await attachmentAction(withdrawnFile);
   assert.deepEqual(lineFileReads(), ['message-withdrawn-file']);
-  const withdrawnOptions = lineRequests().find(request => request.replyToken === 'fixture-reply-withdrawn-file')?.messages[0];
-  const withdrawnChoice = withdrawnOptions?.quickReply?.items[0].action.data;
+  const withdrawnChoice = pickCards('withdrawn-file')[0].action.data;
   const withdrawnSelected = await attachmentAction(drivePostback('withdrawn-choose', withdrawnChoice));
   const withdrawnApproval = button(draft(withdrawnSelected, 'withdrawn-choose'), '批准歸檔');
   const withdrawnClick = drivePostback('withdrawn-approve', withdrawnApproval);
@@ -851,10 +867,10 @@ const config :Workerd.Config = (
   await start('drive-api.capnp', rejectionState);
   await drainDeliveries('line-api');
   await checkStatus(fixture('attachment-cases', { method: 'POST' }), 204);
-  const lineMessage = id => lineRequests().find(request => request.replyToken === 'fixture-reply-' + id)?.messages[0];
+  const lineMessage = id => lineMessagesFor(id)[0];
   const actionsIn = id => lineMessage(id)?.quickReply?.items.map(item => item.action);
   await attachmentAction(fileEvent('rejected-file'));
-  const badCase = actionsIn('rejected-file')?.[0].data;
+  const badCase = pickCards('rejected-file')[0].action.data;
   await attachmentAction(drivePostback('reject-select', badCase));
   const card = actionsIn('reject-select');
   assert.deepEqual(card?.map(action => action.label), ['批准歸檔', '拒絕']);
@@ -885,7 +901,7 @@ const config :Workerd.Config = (
   assert.deepEqual(driveBinaryUploads(), []);
 
   await attachmentAction(fileEvent('corrected-file'));
-  const correctCase = actionsIn('corrected-file')?.[1].data;
+  const correctCase = pickCards('corrected-file')[1].action.data;
   const reselection = await attachmentAction(drivePostback('corrected-select', correctCase));
   assert.match(lineMessage('corrected-select')?.text, /案件 case-b/);
   assert.deepEqual(reselection.operations, []);
@@ -896,6 +912,25 @@ const config :Workerd.Config = (
   assert.equal(corrected.operations[0].state, 'succeeded');
   assert.deepEqual(driveBinaryUploads().map(upload => upload.metadata.parents), [['fixture-folder-b']]);
   console.log('PASS LINE rejection scopes the actor, blocks stale approval, clarifies, and requires separate approval on a corrected case');
+
+  await checkStatus(fixture('attachment-cases', { method: 'POST', body: JSON.stringify('overflow') }), 204);
+  await attachmentAction(fileEvent('paged-file'));
+  const firstPage = pickCards('paged-file');
+  assert.equal(firstPage.length, 11);
+  assert.deepEqual([firstPage[2].title, firstPage[2].detail, firstPage[2].action.label], ['合成分頁案件 1', undefined, '選這案']);
+  assert.equal(firstPage.at(-1).action.label, '更多案件');
+  const paged = await attachmentAction(drivePostback('file-next-page', firstPage.at(-1).action.data));
+  const secondPage = pickCards('file-next-page');
+  assert.equal(lineMessagesFor('file-next-page')[1].contents.type, 'bubble');
+  assert.equal(secondPage.length, 1);
+  assert.match(secondPage[0].title, /…$/);
+  assert.equal(secondPage[0].detail, '案號 case-m-9');
+  assert.equal(secondPage[0].action.label, '選這案');
+  const pagedSelection = await attachmentAction(drivePostback('file-paged-select', secondPage[0].action.data));
+  assert.equal(draft(pagedSelection, 'file-paged-select').proposal.caseId, 'case-m-9');
+  assert.deepEqual(pagedSelection.operations, paged.operations);
+  assert.equal(driveBinaryUploads().length, 1);
+  console.log('PASS card pagination preserves the case on each action, including long or repeated titles and separate approval');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

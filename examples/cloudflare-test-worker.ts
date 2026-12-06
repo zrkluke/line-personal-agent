@@ -48,8 +48,19 @@ export class LineInboxObject extends Inbox {
   override async fetch(request: Request) {
     const pathname = new URL(request.url).pathname;
     if (pathname === '/test-attachment-cases' && request.method === 'POST') {
+      const mode = await request.text();
+      if (mode) {
+        z.literal('overflow').parse(JSON.parse(mode));
+        for (let index = 1; index <= 9; index++) {
+          const id = 'case-m-' + index;
+          const name = index === 9 ? '合成案件乙'.repeat(25) : '合成分頁案件 ' + index;
+          this.storage.sql.exec('INSERT INTO cases VALUES (?,?,?)', id, name, 'fixture-folder-b');
+          this.storage.sql.exec("INSERT INTO case_access VALUES ('fixture-actor',?)", id);
+        }
+        return new Response(null, { status: 204 });
+      }
       this.storage.sql.exec(`
-        INSERT INTO cases VALUES ('case-b','合成案件乙','fixture-folder-b'),('case-private','其他帳號專用案','fixture-folder-private');
+        INSERT INTO cases VALUES ('case-b','合成案件甲','fixture-folder-b'),('case-private','其他帳號專用案','fixture-folder-private');
         INSERT INTO case_access VALUES ('fixture-actor','case-b'),('fixture-other-actor','case-private');
       `);
       return new Response(null, { status: 204 });

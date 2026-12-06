@@ -11,15 +11,39 @@ const requestBody = z.object({
   messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
 });
 
+const postbackAction = z.strictObject({ type: z.literal('postback'), label: z.string().max(20), data: lineActionData });
+const textMessage = z.strictObject({
+  type: z.literal('text'), text: z.string().min(1).max(5000),
+  quickReply: z.strictObject({ items: z.array(z.strictObject({
+    type: z.literal('action'), action: postbackAction,
+  })).min(1).max(13) }).optional(),
+});
+const cardText = z.strictObject({
+  type: z.literal('text'), text: z.string().min(1), wrap: z.literal(true),
+  weight: z.literal('bold').optional(), size: z.literal('sm').optional(),
+});
+const flexBubble = z.strictObject({
+  type: z.literal('bubble'), size: z.literal('kilo'),
+  body: z.strictObject({
+    type: z.literal('box'), layout: z.literal('vertical'), spacing: z.literal('sm'),
+    contents: z.array(cardText).min(1).max(2),
+  }),
+  footer: z.strictObject({
+    type: z.literal('box'), layout: z.literal('vertical'),
+    contents: z.tuple([z.strictObject({
+      type: z.literal('button'), style: z.literal('secondary'), height: z.literal('sm'),
+      action: postbackAction,
+    })]),
+  }),
+});
+const flexMessage = z.strictObject({
+  type: z.literal('flex'), altText: z.string().min(1).max(400),
+  contents: z.union([flexBubble, z.strictObject({ type: z.literal('carousel'),
+    contents: z.array(flexBubble).min(2).max(12) })]),
+});
 const lineReplyRequest = z.strictObject({
   replyToken: z.string().regex(/^fixture-reply-[a-z-]+$/),
-  messages: z.tuple([z.strictObject({
-    type: z.literal('text'), text: z.string().min(1).max(5000),
-    quickReply: z.strictObject({ items: z.array(z.strictObject({
-      type: z.literal('action'),
-      action: z.strictObject({ type: z.literal('postback'), label: z.string().max(20), data: lineActionData }),
-    })).min(1).max(13) }).optional(),
-  })]),
+  messages: z.union([z.tuple([textMessage]), z.tuple([textMessage, flexMessage])]),
 });
 
 async function lineReply(request: Request) {
@@ -42,7 +66,8 @@ function lineFileContent(request: Request, url: URL) {
   }
   const id = z.string().regex(/^\/v2\/bot\/message\/message-([a-z-]+)\/content$/).parse(url.pathname).split('/')[4];
   console.log('TEST_LINE_FILE ' + id);
-  return ['message-archive-file', 'message-withdrawn-file', 'message-rejected-file', 'message-corrected-file'].includes(id ?? '')
+  return ['message-archive-file', 'message-withdrawn-file', 'message-rejected-file', 'message-corrected-file',
+    'message-paged-file'].includes(id ?? '')
     ? new Response(sampleLineFile) : new Response(null, { status: 404 });
 }
 

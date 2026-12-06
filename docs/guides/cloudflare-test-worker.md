@@ -46,7 +46,7 @@ Workers 用 `OPENAI_MODEL` 指定支援 Chat Completions 工具呼叫的模型�
 
 Worker 使用 `LINE_CHANNEL_ACCESS_TOKEN` secret 啟用 LINE Reply API。啟用後，首次通過驗簽的事件會短存 reply token，效期從收件時間起算，最多一分鐘。重送事件沿用原收件，無法換 token 或延長期限。如果首次成功收到的就是重送事件，另以事件發生後 20 分鐘為上限。未配置 secret 時，Workers 仍會保存草稿，當時的收件也不會保存 reply token。[LINE Reply API](https://developers.line.biz/en/reference/messaging-api/nojs/#send-reply-message)
 
-派送交易建立 `sending` 時，同時取出並刪除 token。無權派送時直接刪除，逾期 token 由 alarm 清理。回覆用文字訊息，可附選案或批准的快速回覆按鈕。缺少或過期的 token 會記為 `failed`。LINE 明確拒絕也會記為 `failed`，無法確認是否受理則記為 `unknown`。HTTP 200 時保存 `X-Line-Request-Id` 作為受理回執。[LINE 快速回覆](https://developers.line.biz/en/docs/messaging-api/using-quick-reply/)
+派送交易建立 `sending` 時，同時取出並刪除 token。無權派送時直接刪除，逾期 token 由 alarm 清理。文字回覆可附確認來源或批准的快速回覆按鈕。附件選案以 Flex 卡片顯示。缺少或過期的 token 會記為 `failed`。LINE 明確拒絕也會記為 `failed`，無法確認是否受理則記為 `unknown`。HTTP 200 時保存 `X-Line-Request-Id` 作為受理回執。[LINE 快速回覆](https://developers.line.biz/en/docs/messaging-api/using-quick-reply/)
 
 本機測試使用假 channel access token。驗證涵蓋文字、按鈕、回執、缺少或過期的 token、撤權，以及結果不明後的 webhook 重送。這些狀態都不會改走 Push API。
 
@@ -75,7 +75,7 @@ Google 對外部 OAuth 應用程式的「測試中」狀態發出效期 7 天的
 ## LINE 檔案附件本機驗證
 
 - Workers 接收已驗簽、白名單使用者私訊的 LINE 檔案。背景工作優先用訊息 ID 取得原檔，核對實際大小後把原檔與 SHA-256 暫存在 Durable Object。首版本機範圍為 1 MiB 以內的檔案，原檔暫存 15 分鐘。取得失敗時請使用者重新傳送。 [LINE 取得附件](https://developers.line.biz/en/reference/messaging-api/nojs/#get-content)
-- LINE 只顯示操作者有權使用的案件。選案後建立待批准提案，批准卡顯示原檔名、大小、案件及目的地。首次選案會固定該附件的案件；若選錯可重新傳送檔案並選案。
+- LINE 將案名和「選這案」放在同一張 Flex 卡。只顯示操作者有權使用的案件，同名或截短的案名會加上案號。一頁最多顯示 10 個案件，可按「更多案件」查看下一頁。選案會建立待批准提案，批准卡顯示原檔名、大小、案件及目的地。首次選案會固定該附件的案件，選錯時可重傳檔案並重新選案。 [LINE Flex 卡片](https://developers.line.biz/en/docs/messaging-api/flex-message-elements/)
 - 獨立批准後，Worker 在上傳前重驗來源、批准和目的地，再將原始位元組、檔名及 SHA-256 保存至私人 Drive 資料夾。LINE 收回會清除暫存原檔，並使尚未送出的歸檔失效。驗證用含 NUL 與非 UTF-8 位元組的合成檔，覆蓋重啟、跨帳號操作、重送和收回。 [LINE 收回事件](https://developers.line.biz/en/reference/messaging-api/nojs/#unsend-event) · [Drive 多部分上傳](https://developers.google.com/workspace/drive/api/guides/manage-uploads#multipart)
 
 ## 拒絕歸檔提案

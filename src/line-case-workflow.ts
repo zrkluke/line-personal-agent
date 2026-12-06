@@ -104,7 +104,7 @@ export class LineCaseWorkflow {
   private buttonData(data: string, kind: Command['kind']): LineButton {
     const labels = {
       select: '選擇此案件與來源', approve: '批准歸檔', reject: '拒絕',
-      'select-attachment': '選擇案件', 'attachment-next': '更多案件',
+      'select-attachment': '選這案', 'attachment-next': '更多案件',
     } satisfies Record<Command['kind'], string>;
     return {
       type: 'postback' as const,
@@ -315,19 +315,29 @@ export class LineCaseWorkflow {
 
   private attachmentMessage(event: LineInboxEvent, draft: Extract<ReplyDraft, { kind: 'attachment' }>): LineReplyMessage {
     const { fileName } = this.requireAttachment(event, draft.sourceId);
-    if (!this.queueDriveArchive) return { text: `已接收附件 ${fileName}。Google Drive 歸檔尚未啟用。` };
-    const options = draft.choices.flatMap(({ caseId, button }) => {
-      const target = this.cases.findCases(event.actorId, caseId).find(item => item.caseId === caseId);
-      if (!target) return [];
-      return [{ name: [...target.name].slice(0, 100).join(''), caseId,
-        button: this.buttonForReply(event, button, { kind: 'select-attachment', sourceId: draft.sourceId, caseId }) }];
+    const received = `已接收附件 ${fileName}。`;
+    if (!this.queueDriveArchive) return { text: received + 'Google Drive 歸檔尚未啟用。' };
+    const choices = new Map(draft.choices.map(choice => [choice.caseId, choice.button]));
+    const visible = this.cases.attachmentCasesForReply(event.actorId, [...choices.keys()]);
+    const cards = visible.map(({ caseId, name, sameName }) => {
+      const button = choices.get(caseId);
+      if (!button) throw new Rejected('選案按鈕已失效');
+      const displayName = name.trim() || caseId;
+      const characters = [...displayName];
+      const shortened = characters.length > 100;
+      const title = shortened ? characters.slice(0, 99).join('') + '…' : displayName;
+      return {
+        title,
+        ...((sameName || shortened) && title !== caseId ? { detail: `案號 ${caseId}` } : {}),
+        button: this.buttonForReply(event, button, { kind: 'select-attachment', sourceId: draft.sourceId, caseId }),
+      };
     });
-    const title = `已接收附件 ${fileName}。`;
-    const buttons = options.map((option, index) => ({ ...option.button, label: `選擇案件 ${index + 1}` }));
-    if (draft.next) buttons.push(this.buttonForReply(event, draft.next.button,
-      { kind: 'attachment-next', sourceId: draft.sourceId, after: draft.next.after }));
-    const choices = options.map((option, index) => `${index + 1}. ${option.name}（${option.caseId}）`);
-    if (buttons.length === 0) return { text: title + '目前沒有可選擇的案件。' };
-    return { text: [title + '請選擇案件，再另行批准歸檔。', ...choices].join('\n'), buttons };
+    if (draft.next) cards.push({
+      title: '還有其他案件',
+      button: this.buttonForReply(event, draft.next.button,
+        { kind: 'attachment-next', sourceId: draft.sourceId, after: draft.next.after }),
+    });
+    if (cards.length === 0) return { text: received + '目前沒有可選擇的案件。' };
+    return { text: received + '選案後，再另行批准歸檔。', cards };
   }
 }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { SendReply } from '../line-delivery-ledger.js';
 import { lineReplyToken } from '../line-events.js';
+import type { LineCard, LineReplyMessage } from '../line-reply.js';
 
 const endpoint = 'https://api.line.me/v2/bot/message/reply';
 const accessToken = z.string().regex(/^[!-~]+$/);
@@ -13,18 +14,49 @@ export type WorkerReplySender = (input: Parameters<SendReply>[0] & {
   reply: z.infer<typeof replyCredential> | undefined;
 }) => ReturnType<SendReply>;
 
+function cardBubble({ title, detail, button }: LineCard) {
+  return {
+    type: 'bubble',
+    size: 'kilo',
+    body: {
+      type: 'box', layout: 'vertical', spacing: 'sm',
+      contents: [
+        { type: 'text', text: title, weight: 'bold', wrap: true },
+        ...(detail ? [{ type: 'text', text: detail, size: 'sm', wrap: true }] : []),
+      ],
+    },
+    footer: {
+      type: 'box', layout: 'vertical',
+      contents: [{ type: 'button', style: 'secondary', height: 'sm', action: button }],
+    },
+  };
+}
+
+function lineMessages(message: LineReplyMessage) {
+  if (message.cards) {
+    const text = { type: 'text', text: message.text };
+    const [first, ...rest] = message.cards.map(cardBubble);
+    if (!first) return [text];
+    return [text, {
+      type: 'flex', altText: '選擇附件要歸檔的案件',
+      contents: rest.length ? { type: 'carousel', contents: [first, ...rest] } : first,
+    }];
+  }
+  const buttons = message.buttons ?? (message.button && [message.button]);
+  const quickReply = buttons?.length ? { items: buttons.map(action => ({ type: 'action', action })) } : undefined;
+  return [{ type: 'text', text: message.text, quickReply }];
+}
+
 export function createLineReplySender(secret: string | undefined): WorkerReplySender | undefined {
   const key = accessToken.safeParse(secret);
   if (!key.success) return;
 
   return async ({ message, reply, signal }) => {
     if (!reply || reply.expiresAt <= Date.now() || message.text.length > maxTextLength) return { kind: 'failed' };
-    const buttons = message.buttons ?? (message.button && [message.button]);
-    const quickReply = buttons?.length ? { items: buttons.map(action => ({ type: 'action', action })) } : undefined;
     const response = await fetch(endpoint, {
       method: 'POST', signal, redirect: 'manual',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key.data}` },
-      body: JSON.stringify({ replyToken: reply.token, messages: [{ type: 'text', text: message.text, quickReply }] }),
+      body: JSON.stringify({ replyToken: reply.token, messages: lineMessages(message) }),
     });
     void response.body?.cancel().catch(() => {});
     const receipt = receiptId.safeParse(response.headers.get('x-line-request-id'));

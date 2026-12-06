@@ -22,4 +22,9 @@ export const replyDraft = z.discriminatedUnion('kind', [
 ]);
 export type ReplyDraft = z.infer<typeof replyDraft>;
 
-export type LineReplyMessage = { text: string; button?: LineButton; buttons?: LineButton[] };
+export type LineCard = { title: string; detail?: string; button: LineButton };
+
+export type LineReplyMessage = { text: string } & (
+  | { cards: LineCard[]; button?: never; buttons?: never }
+  | { cards?: never; button?: LineButton; buttons?: LineButton[] }
+);

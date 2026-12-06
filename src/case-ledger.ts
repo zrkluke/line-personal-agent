@@ -11,6 +11,7 @@ import { attachmentMetadata } from './line-attachments.js';
 
 const lifetime = 15 * 60 * 1000;
 const requestBinding = z.tuple([z.literal('request'), actorId, z.string()]);
+const attachmentCaseSummary = caseSummary.extend({ sameName: z.union([z.literal(0), z.literal(1)]) });
 const askCause = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('missing-context') }),
   z.strictObject({ kind: z.literal('changed-selection') }),
@@ -273,6 +274,18 @@ export class CaseLedger {
       SELECT c.caseId,c.name FROM cases c JOIN case_access a USING(caseId)
       WHERE a.actorId=? AND (? IS NULL OR c.caseId>?) ORDER BY c.caseId LIMIT 11
     `, actor, after, after).map(row => caseSummary.parse(row));
+  }
+
+  attachmentCasesForReply(actor: ActorId, ids: readonly CaseId[]) {
+    return this.sql.all(`
+      SELECT c.caseId,c.name,EXISTS (
+        SELECT 1 FROM cases other JOIN case_access a ON a.caseId=other.caseId
+        WHERE a.actorId=access.actorId AND other.caseId<>c.caseId AND trim(other.name)=trim(c.name)
+      ) AS sameName
+      FROM json_each(?) requested JOIN cases c ON c.caseId=requested.value
+      JOIN case_access access ON access.caseId=c.caseId
+      WHERE access.actorId=? ORDER BY requested.key
+    `, JSON.stringify(ids), actor).map(row => attachmentCaseSummary.parse(row));
   }
 
   selectAttachment(input: { eventId: EventId; actorId: ActorId; userId: string; sourceId: SourceId; caseId: CaseId }) {
