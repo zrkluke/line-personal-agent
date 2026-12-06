@@ -10,7 +10,7 @@ import { attachmentMetadata } from './line-attachments.js';
 import { lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineFileEvent,
   type LineInboxEvent, type LineTextEvent, type LinePostbackEvent } from './line-events.js';
 import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
-import { LineRejections, rejectionReason, rejectionReasonPrefix } from './line-rejections.js';
+import { isArchiveCloseText, LineRejections, rejectionReason, rejectionReasonPrefix } from './line-rejections.js';
 
 const command = z.discriminatedUnion('kind', [
   archiveSelection.omit({ actorId: true, eventId: true, intent: true }).extend({ kind: z.literal('select') }),
@@ -195,6 +195,11 @@ export class LineCaseWorkflow {
 
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
     const event = this.requireEvent(this.inbox.text(key));
+    if (isArchiveCloseText(event.text)) {
+      return this.rejections.close(event, requestId(event), event.text.trim())
+        ? { kind: 'rejection-guidance' as const }
+        : { kind: 'rejection-input' as const, issue: 'no-pending' as const };
+    }
     if (this.isRejectionReason(event)) return this.processRejectionReason(event, model);
     const input = { actorId: event.actorId, eventId: requestId(event), prompt: event.text };
     const result = model === undefined ? this.restoreText(input) : await assess(this.cases, input, model);
@@ -205,7 +210,8 @@ export class LineCaseWorkflow {
   }
 
   isRejectionReason(event: LineTextEvent) {
-    return rejectionReasonPrefix.test(event.text.trim()) || this.rejections.acceptsReason(event, requestId(event));
+    return isArchiveCloseText(event.text) || rejectionReasonPrefix.test(event.text.trim())
+      || this.rejections.acceptsReason(event, requestId(event));
   }
 
   private async processRejectionReason(event: LineTextEvent, model?: Exclude<LanguageModel, string>): Promise<

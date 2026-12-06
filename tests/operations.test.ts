@@ -382,6 +382,36 @@ test('補傳同一份附件只產生一張原案件提案，失效或無權的�
   assert.equal(service.replaceAttachment(restaged.event), undefined);
 });
 
+test('拒絕後結束歸檔會讓已發出的重選卡失效', t => {
+  const { db, service, clock } = setup(t);
+  const sql = nodeCaseSql(db);
+  const event = lineFileEvent.parse({
+    destination: 'fixture-bot', providerId: 'fixture-provider', webhookEventId: 'file-close',
+    userId: 'user-a', actorId: 'lawyer-a', timestamp: clock.now,
+    file: { messageId: 'close-file', name: '合成附件.pdf', size: 1 },
+  });
+  const file = storeLineAttachment(sql, event, new Uint8Array([42]), clock.now);
+  assert.ok(file);
+  const rejections = new LineRejections(sql, service, () => clock.now);
+  const choice = { actorId: event.actorId, userId: event.userId, sourceId: file };
+  const original = service.selectAttachment({ ...choice, eventId: eventId.parse('close-pick-a'), caseId: caseId.parse('case-a') });
+  assert.equal(original.kind, 'pending');
+  assert.equal(rejections.start(event, original.proposal), 'rejected');
+  const reason = eventId.parse('close-reselect-reason');
+  rejections.recordReason(event, reason, '選錯案件了');
+  rejections.saveDecision(event, reason, 'reselect');
+  assert.equal(service.attachmentReselection(event.actorId, file, reason).caseId, 'case-a');
+
+  const close = eventId.parse('close-cancel-reselection');
+  assert.equal(rejections.close(event, close, '不用歸檔了'), true);
+  assert.equal(rejections.close(event, close, '不用歸檔了'), true);
+  assert.throws(() => rejections.decisionForReply(event, reason), Rejected);
+  assert.throws(() => service.selectAttachment({ ...choice, eventId: eventId.parse('close-pick-b'),
+    caseId: caseId.parse('case-b'), reselectionEventId: reason }), /這次歸檔已結束/);
+  assert.throws(() => service.approve({ ...click(original.proposal), eventId: 'close-stale-approval' }), /提案已拒絕/);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM operations').get()?.count, 0);
+});
+
 test('派送被擋後，只有新的有效批准事件可重新排入', async t => {
   const { db, service } = setup(t);
   const a = await propose(service);

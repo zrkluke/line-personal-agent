@@ -7,6 +7,14 @@ import type { LineInboxEvent } from './line-events.js';
 
 export const rejectionReasonPrefix = /^拒絕原因(?: *[:：]|$)/u;
 export const rejectionReason = z.string().min(1).max(1000);
+export const archiveClosePhrases = ['不用歸檔了', '這次不用歸檔了'] as const;
+export const archiveCloseTrim = ' \t\r\n　。！!';
+
+const archiveClosePattern = new RegExp(`^[${archiveCloseTrim}]*(?:${archiveClosePhrases.join('|')})[${archiveCloseTrim}]*$`, 'u');
+
+export function isArchiveCloseText(text: string) {
+  return archiveClosePattern.test(text);
+}
 
 const reasonWindowMs = 15 * 60_000;
 const savedReason = z.object({ proposalId, reason: rejectionReason, decision: rejectionDecision.nullable() });
@@ -22,6 +30,12 @@ export function latestLineRejection(sql: CaseSql, event: LineInboxEvent) {
     ORDER BY r.rowid DESC LIMIT 1
   `, ...scope(event));
   return row && proposalId.parse(row.proposalId);
+}
+
+export function rejectionClosed(sql: CaseSql, id: ProposalId) {
+  return sql.one(`
+    SELECT 1 FROM proposal_rejection_reasons WHERE proposalId=? AND decision='close'
+  `, id) !== undefined;
 }
 
 export class LineRejections {
@@ -90,6 +104,30 @@ export class LineRejections {
       || this.sql.one('SELECT 1 FROM proposal_rejection_reasons WHERE eventId=?', key) !== undefined;
   }
 
+  close(event: LineInboxEvent, key: EventId, reason: string) {
+    return this.transaction(() => {
+      const previous = this.reasonForEvent(event, key);
+      if (previous) {
+        if (previous.reason !== reason || previous.decision !== 'close') throw new Rejected('事件已綁定不同的拒絕原因');
+        return true;
+      }
+      const id = latestLineRejection(this.sql, event);
+      if (!id || rejectionClosed(this.sql, id) || !this.sql.one(`
+        SELECT 1 FROM proposal_rejections r WHERE r.proposalId=? AND r.rejectedAt<=? AND r.expiresAt>?
+          AND r.expiresAt>? AND NOT EXISTS (
+            SELECT 1 FROM proposal_rejection_reasons n JOIN line_attachment_replacements x ON x.reasonEventId=n.eventId
+            WHERE n.proposalId=r.proposalId AND x.replacementSourceId IS NOT NULL
+          )
+      `, id, event.timestamp, event.timestamp, this.now())) return false;
+
+      this.requireRejection(event, id);
+      this.sql.write(`
+        INSERT INTO proposal_rejection_reasons(eventId,proposalId,reason,decision) VALUES (?,?,?,'close')
+      `, key, id, reason);
+      return true;
+    });
+  }
+
   private reasonForEvent(event: LineInboxEvent, key: EventId) {
     const row = this.sql.one('SELECT proposalId,reason,decision FROM proposal_rejection_reasons WHERE eventId=?', key);
     if (!row) return;
@@ -122,7 +160,8 @@ export class LineRejections {
 
   saveDecision(event: LineInboxEvent, key: EventId, decision: RejectionDecision) {
     this.transaction(() => {
-      if (!this.reasonForEvent(event, key)) throw new Rejected('拒絕原因無法使用');
+      const saved = this.reasonForEvent(event, key);
+      if (!saved || rejectionClosed(this.sql, saved.proposalId)) throw new Rejected('拒絕原因無法使用');
       this.sql.write('UPDATE proposal_rejection_reasons SET decision=? WHERE eventId=? AND decision IS NULL', decision, key);
       if (decision === 'replace') {
         this.sql.write(`
@@ -144,7 +183,9 @@ export class LineRejections {
 
   decisionForReply(event: LineInboxEvent, key: EventId) {
     const saved = this.reasonForEvent(event, key);
-    if (!saved?.decision) throw new Rejected('拒絕原因回覆已失效');
+    if (!saved?.decision || (saved.decision !== 'close' && rejectionClosed(this.sql, saved.proposalId))) {
+      throw new Rejected('拒絕原因回覆已失效');
+    }
     return { proposal: saved.proposal, decision: saved.decision };
   }
 }

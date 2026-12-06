@@ -9,7 +9,7 @@ import {
 import type { CaseSql } from './case-sql.js';
 import { attachmentMetadata, lineFileSource } from './line-attachments.js';
 import type { LineFileEvent } from './line-events.js';
-import { latestLineRejection } from './line-rejections.js';
+import { latestLineRejection, rejectionClosed } from './line-rejections.js';
 
 const lifetime = 15 * 60 * 1000;
 const requestBinding = z.tuple([z.literal('request'), actorId, z.string()]);
@@ -306,6 +306,7 @@ export class CaseLedger {
     `, reason, id, actor, now, now);
     if (!row) throw new Rejected('附件重選已失效');
     const rejected = proposal.parse(row);
+    if (rejectionClosed(this.sql, rejected.proposalId)) throw new Rejected('這次歸檔已結束');
     return this.sourceForReply(actor, { sourceId: id, caseId: rejected.caseId, version: rejected.sourceVersion });
   }
 
@@ -362,7 +363,7 @@ export class CaseLedger {
       }
 
       const latest = latestLineRejection(this.sql, event);
-      if (!latest) return;
+      if (!latest || rejectionClosed(this.sql, latest)) return;
       const pending = this.sql.one(`
         SELECT n.eventId,c.caseId FROM proposal_rejections r JOIN proposal_rejection_reasons n USING(proposalId)
         JOIN line_attachment_replacements x ON x.reasonEventId=n.eventId JOIN proposals p USING(proposalId)

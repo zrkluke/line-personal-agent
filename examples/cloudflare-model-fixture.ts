@@ -69,7 +69,8 @@ function lineFileContent(request: Request, url: URL) {
   if (id === 'message-replacement-new') return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00, 0xfe, 0x81, 0x0d, 0x0a]));
   return ['message-archive-file', 'message-withdrawn-file', 'message-rejected-file',
     'message-paged-file', 'message-replacement-original', 'message-replacement-foreign',
-    'message-replacement-extra', 'message-replacement-delayed'].includes(id ?? '')
+    'message-replacement-extra', 'message-replacement-delayed', 'message-close-original',
+    'message-close-next', 'message-close-after-replacement'].includes(id ?? '')
     ? new Response(sampleLineFile) : new Response(null, { status: 404 });
 }
 

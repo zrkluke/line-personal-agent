@@ -26,6 +26,7 @@ const revokedDriveState = path.join(sandbox, 'revoked-drive-state');
 const attachmentState = path.join(sandbox, 'attachment-state');
 const rejectionState = path.join(sandbox, 'rejection-state');
 const replacementState = path.join(sandbox, 'replacement-state');
+const closeState = path.join(sandbox, 'close-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 const bytes = [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a];
@@ -263,7 +264,8 @@ function setDriveFolder(folder) {
 
 try {
   await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState),
-    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState), mkdir(rejectionState), mkdir(replacementState)]);
+    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState),
+    mkdir(rejectionState), mkdir(replacementState), mkdir(closeState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -1045,6 +1047,51 @@ const config :Workerd.Config = (
   assert.match(lineMessage('replacement-disabled-reason')?.text, /Google Drive 歸檔尚未啟用/);
   assert.deepEqual(driveBinaryUploads(), []);
   console.log('PASS a replacement prompt reports when Drive archiving is disabled');
+  await stop();
+
+  await start('attachment-api.capnp', closeState);
+  await drainDeliveries('line-api');
+  await checkStatus(fixture('attachment-cases', { method: 'POST' }), 204);
+  await attachmentAction(fileEvent('close-original'));
+  await attachmentAction(drivePostback('close-select', pickCards('close-original')[0].action.data));
+  const [closeOldApprove, closeReject] = actionsIn('close-select');
+  await attachmentAction(drivePostback('close-reject', closeReject.data));
+  const closing = { ...event('close-reason', '不用歸檔了'), timestamp: Date.now(), replyToken: 'fixture-reply-close-reason' };
+  const nextFile = { ...fileEvent('close-next'), timestamp: closing.timestamp + 1 };
+  const closed = await attachmentAction(closing, nextFile);
+  assert.equal(draft(closed, 'close-reason').kind, 'rejection-guidance');
+  assert.equal(lineMessage('close-reason')?.text, '已記錄拒絕原因。這次歸檔已結束。');
+  assert.equal(draft(closed, 'close-next').kind, 'attachment');
+  assert.equal(pickCards('close-next').length, 2);
+  assert.deepEqual(closed.operations, []);
+  assert.deepEqual(driveBinaryUploads(), []);
+  assert.equal(modelRequests(), 0);
+  await stop();
+
+  await start('drive-api.capnp', closeState);
+  const oldClick = await attachmentAction(drivePostback('close-stale-approve', closeOldApprove.data));
+  assert.equal(draft(oldClick, 'close-stale-approve').kind, 'unfinished');
+  await checkStatus(signed(packet({ ...closing, deliveryContext: { isRedelivery: true } })), 200);
+  assert.deepEqual(oldClick.operations, []);
+  const pickNext = await attachmentAction(drivePostback('close-select-next', draft(closed, 'close-next').choices[1].button.data));
+  assert.equal(draft(pickNext, 'close-select-next').proposal.caseId, 'case-b');
+  const [, rejectNext] = actionsIn('close-select-next');
+  await attachmentAction(drivePostback('close-next-reject', rejectNext.data), {
+    ...event('close-replacement-reason', '附件缺頁，我會補傳完整版'), timestamp: Date.now(),
+    replyToken: 'fixture-reply-close-replacement-reason',
+  });
+  assert.match(lineMessage('close-replacement-reason')?.text, /有效附件會沿用案件 case-b/);
+  const afterReplacement = { ...event('close-cancel-replacement', '不用歸檔了。'), timestamp: Date.now(),
+    replyToken: 'fixture-reply-close-cancel-replacement' };
+  const normal = await attachmentAction(afterReplacement,
+    { ...fileEvent('close-after-replacement'), timestamp: afterReplacement.timestamp + 1 });
+  assert.equal(lineMessage('close-cancel-replacement')?.text, '已記錄拒絕原因。這次歸檔已結束。');
+  assert.equal(draft(normal, 'close-after-replacement').kind, 'attachment');
+  assert.equal(pickCards('close-after-replacement').length, 2);
+  assert.deepEqual(normal.operations, []);
+  assert.deepEqual(driveBinaryUploads(), []);
+  assert.equal(modelRequests(), 1);
+  console.log('PASS direct closure needs no model, blocks old approval, and sends later attachments to case selection');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

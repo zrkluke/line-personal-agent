@@ -300,7 +300,7 @@ test('LINE 按鈕與文字共用事件去重，跨種類或內容衝突時回滾
   assert.equal(db.prepare('SELECT count(*) AS n FROM line_postbacks').get()?.n, 1);
 });
 
-test('已驗簽 LINE 拒絕只能由提案操作者送出，保存原因後重跑不再問模型', async t => {
+test('已驗簽 LINE 拒絕只限提案操作者，直接回不用歸檔即可結束且重送不問模型', async t => {
   const db = memoryDb(t);
   const channel = { ...config, actorsByLineUserId: new Map([
     ...config.actorsByLineUserId, ['alternate-account', 'lawyer-a'],
@@ -336,17 +336,19 @@ test('已驗簽 LINE 拒絕只能由提案操作者送出，保存原因後重�
   assert.throws(() => actions.processPostback(stale), /提案已拒絕/);
   assert.throws(() => actions.messageForDelivery(pick, 'postback', 'synthetic-user', pending), Rejected);
 
-  const reason = { ...textEvent('reject-reason', '這次不用歸檔了'), timestamp: 1_765_000_000_002 };
-  const wrongUser = { ...textEvent('wrong-reason', '拒絕原因：改選案件'), source: { type: 'user', userId: 'alternate-account' } };
+  const reason = { ...textEvent('reject-reason', '不用歸檔了'), timestamp: 1_765_000_000_002 };
+  const wrongUser = { ...reason, webhookEventId: 'wrong-reason', source: { type: 'user', userId: 'alternate-account' } };
   assert.equal((await send(packet(wrongUser, reason))).status, 200);
   assert.deepEqual(await workflow().processText(key('wrong-reason'), script()), { kind: 'rejection-input', issue: 'no-pending' });
   const model = script(step(call('guideRejection', { decision: 'close' })));
   const result = await workflow().processText(key('reject-reason'), model);
   assert.deepEqual(result, { kind: 'rejection-guidance' });
   assert.deepEqual(await workflow().processText(key('reject-reason'), model), result);
-  assert.equal(model.doGenerateCalls.length, 1);
+  assert.equal(model.doGenerateCalls.length, 0);
   assert.match(actions.messageForDelivery(key('reject-reason'), 'text', 'synthetic-user', result).text, /已記錄拒絕原因.*已結束/);
-  assert.deepEqual(db.prepare('SELECT reason FROM proposal_rejection_reasons').all().map(row => row.reason), ['這次不用歸檔了']);
+  assert.deepEqual(db.prepare('SELECT reason,decision FROM proposal_rejection_reasons').all().map(row => ({ ...row })),
+    [{ reason: '不用歸檔了', decision: 'close' }]);
+  assert.throws(() => actions.processPostback(stale), /提案已拒絕/);
   assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
 
   db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'");

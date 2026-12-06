@@ -9,6 +9,7 @@ import { LineDeliveryLedger, lineDeliverySchema } from '../line-delivery-ledger.
 import { lineFileEvent, lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
   type LineEventKey, type LineFileEvent, type LineInboxEvent } from '../line-events.js';
 import { replyDraft, type ReplyDraft } from '../line-reply.js';
+import { archiveClosePhrases, archiveCloseTrim } from '../line-rejections.js';
 import { schema } from '../schema.js';
 import { readChannel, type WorkerEnv } from './config.js';
 import { DriveArchiveQueue, driveArchiveSchema } from './drive-archive-queue.js';
@@ -138,9 +139,10 @@ export class LineInboxObject {
       WHERE w.reply IS NULL AND (w.leaseUntil IS NULL OR w.leaseUntil<=?)
       ORDER BY CASE WHEN json_valid(i.event) THEN
         CASE WHEN json_type(i.event,'$.data') IS NOT NULL THEN 0
-          WHEN json_type(i.event,'$.file') IS NOT NULL THEN 1 ELSE 2 END
-        ELSE 2 END, w.inboxId LIMIT 1
-    `, now);
+          WHEN trim(json_extract(i.event,'$.text'),?) IN (SELECT value FROM json_each(?)) THEN 1
+          WHEN json_type(i.event,'$.file') IS NOT NULL THEN 2 ELSE 3 END
+        ELSE 3 END, w.inboxId LIMIT 1
+    `, now, archiveCloseTrim, JSON.stringify(archiveClosePhrases));
     return row && jobRow.parse(row);
   }
 
