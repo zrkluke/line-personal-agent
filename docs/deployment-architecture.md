@@ -75,7 +75,7 @@ flowchart TD
 
 既有工具循環、案件權限、來源版本、提案與補問接續可沿用。雲端轉接集中在儲存交易、持久工作與 Web Request 入口。`node:sqlite` 的相容模組不代表可用的 `DatabaseSync`；也不能因 Workers 支援部分 Node API 就原封不動部署本機程式。[Node 相容性](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)。
 
-本機 Node.js 和 Cloudflare 原型已共用案件循環、按鈕與交付規則。Workers 已接上 OpenAI 與 LINE Reply API。LINE 回覆已通過本機模擬和一則測試頻道私訊的雲端實測。Drive 先用本機 API 替身驗證批准後保存來源摘錄，待測試帳號的真實寫入與權杖更新驗證。[LINE 本機原型](line-webhook-prototype.md) · [Cloudflare 測試版](cloudflare-test-worker.md)
+本機 Node.js 和 Cloudflare 原型已共用案件循環、按鈕與交付規則。Workers 已接上 OpenAI 與 LINE Reply API，並以合成案件從測試 LINE 頻道選案、批准，實際將來源摘錄寫入私人 Drive 資料夾。這次雲端實測使用短效 access token，OAuth 權杖自動更新留待驗證。[LINE 本機原型](line-webhook-prototype.md) · [Cloudflare 測試版](cloudflare-test-worker.md)
 
 `#reads` 依本輪物件身分驗證讀取證據，首版讓 Agent 與案件服務位於同一 DO、同一回合。重啟後重新查證，避免跨 RPC 傳遞物件當作權限證明。
 

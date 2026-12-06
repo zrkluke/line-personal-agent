@@ -62,13 +62,20 @@ Workers 從 `GOOGLE_DRIVE_ACCESS_TOKEN` secret 讀取短效測試憑證。寫入
 
 Worker 用 `files.create` 上傳該版摘錄，成功後保存 Drive 檔案 ID。明確拒絕會暫停歸檔，須重新確認並批准。若可能已寫入但沒有回執，或上傳期間中斷，操作保留待核對且不重送。核對時可用同一 OAuth 應用程式，在指定資料夾內搜尋檔案的 `appProperties.operationKey`。 [建立檔案](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/create) · [搜尋檔案屬性](https://developers.google.com/workspace/drive/api/guides/search-files#query_string_examples)
 
-本機測試以合成案件與 Google Drive API 替身驗證單次寫入、撤權、共享資料夾、重送及中斷後恢復。真實 Drive 寫入和 OAuth 權杖更新待驗證。
+本機測試以合成案件與 Google Drive API 替身驗證單次寫入、撤權、共享資料夾、重送及中斷後恢復。
 
 ## 2026-12-06 雲端部署與 LINE 實測
 
 - 以提交 `ff9e626` 部署測試 Worker 到 Cloudflare Workers Free，使用 SQLite Durable Object。測試 Worker 啟用 `workers.dev`，預覽網址維持關閉。LINE 與 OpenAI 憑證由 Worker Secrets 注入。
 - LINE 測試頻道的 Webhook URL 指向 Worker 的 `/webhook`。部署後，LINE 對該網址的 Verify 回傳 HTTP 200，設定回讀也確認 Use webhook 已啟用。
 - 測試帳號私訊一則合成歸檔問題。Workers 收到簽章 Webhook 並回 HTTP 200，背景處理後，LINE 聊天畫面收到補問，要求提供案件編號或其他可辨識線索。
-- 本次實測涵蓋真實 LINE 收件與文字回覆。選案按鈕和批准流程已通過本機模擬，真實 Drive 歸檔待驗證。
+- 本輪實測涵蓋真實 LINE 收件與文字回覆。後續以同一個測試頻道驗證選案、批准與 Drive 歸檔。
+
+## 2026-12-06 LINE 到 Google Drive 實測
+
+- 測試 Worker 使用提交 `5bda3a5` 的歸檔程式。Google 測試帳號透過桌面應用程式用戶端授予 `drive.file` 權限，並以同一 OAuth 用戶端建立專用私人 My Drive 資料夾。Worker 使用短效 access token。
+- 測試帳號用 LINE 私訊指定合成案件、來源和第 1 版。選案後，LINE 顯示來源版本、目的地和獨立的「批准歸檔」按鈕。按下批准後，LINE 回覆「歸檔已完成」。
+- 從 Drive API 核對指定資料夾內有一份此次歸檔的 UTF-8 文字檔。檔案處於私人狀態，有對應的操作標記，文字內容與批准的第 1 版摘錄一致。
+- 移除臨時合成資料綁定後，回讀確認 Worker 使用一般入口，LINE Webhook 驗簽探測回傳 HTTP 200。OAuth 權杖自動更新留待後續驗證。
 
 `wrangler.jsonc` 定義 Worker 入口與 SQLite 類別。本機與雲端各自使用對應的啟動設定。

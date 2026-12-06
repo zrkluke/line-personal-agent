@@ -8,7 +8,7 @@
 
 第一輪成果可先看 [13 個框架比較](docs/framework-comparison.md)，再看 [LINE API 限制](docs/line-api-research.md)、[Google 授權](docs/google-integration-research.md)、[需求與驗收](docs/requirements-and-acceptance.md) 及 [雲端部署](docs/cloud-deployment-research.md)。
 
-Node.js 和 Cloudflare 的本機測試版可在背景處理 LINE 事件，執行查案、選案與批准，並在模擬送出前重驗權限、記錄交付。Workers Free 測試版已收到實際 LINE 私訊並回傳補問。Workers 的 Drive 歸檔已用合成案件測試，獨立批准後會保存來源摘錄與檔案 ID。[LINE 本機原型](docs/line-webhook-prototype.md) · [Cloudflare 本機驗證](docs/cloudflare-test-worker.md)
+Node.js 和 Cloudflare 的本機測試版可在背景處理 LINE 事件，執行查案、選案與批准，並在模擬送出前重驗權限、記錄交付。Workers Free 測試版已用合成案件從 LINE 選案、批准，將來源摘錄實際寫入私人 Google Drive 資料夾。[LINE 本機原型](docs/line-webhook-prototype.md) · [Cloudflare 測試與雲端實測](docs/cloudflare-test-worker.md)
 
 [三種部署方案比較摘要](docs/cloud-deployment-research.md#三種部署方案比較摘要) 保存 2026-11-06 的月費假設。2026-11-09 曾建議 TypeScript、Node.js、LangGraph、Postgres 與 Docker，先 Render 再 Cloud Run。這是尚未實作的歷史研究，已由十二月的 TypeScript、AI SDK、本機 SQLite 單一 Agent 原型取代。M01 至 M08 保留為正式部署的後續驗收，不是目前本機原型的前置條件。[當時的元件分工](docs/cloud-deployment-research.md#目前建議的第一個原型) 保留供正式部署時比較。
 
