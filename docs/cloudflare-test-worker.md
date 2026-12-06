@@ -84,6 +84,13 @@ Google 對外部 OAuth 應用程式的「測試中」狀態發出效期 7 天的
 - 測試 Worker 使用提交 `5bda3a5` 的歸檔程式。Google 測試帳號透過桌面應用程式用戶端授予 `drive.file` 權限，並以同一 OAuth 用戶端建立專用私人 My Drive 資料夾。Worker 使用短效 access token。
 - 測試帳號用 LINE 私訊指定合成案件、來源和第 1 版。選案後，LINE 顯示來源版本、目的地和獨立的「批准歸檔」按鈕。按下批准後，LINE 回覆「歸檔已完成」。
 - 從 Drive API 核對指定資料夾內有一份此次歸檔的 UTF-8 文字檔。檔案處於私人狀態，有對應的操作標記，文字內容與批准的第 1 版摘錄一致。
-- 移除臨時合成資料綁定後，回讀確認 Worker 使用一般入口，LINE Webhook 驗簽探測回傳 HTTP 200。OAuth 權杖自動更新留待後續驗證。
+- 移除臨時合成資料綁定後，回讀確認 Worker 使用一般入口，LINE Webhook 驗簽探測回傳 HTTP 200。
+
+## 2026-12-06 Google OAuth 換發雲端實測
+
+- 部署提交 `d2b6ee6`，用同一個 Google 測試帳號及 OAuth 用戶端取得 `drive.file` 離線授權。回讀確認測試 Worker 使用 refresh token 和對應的 OAuth 用戶端設定。
+- 測試帳號在 LINE 選定新的合成案件及來源第 1 版，並獨立批准。測試 Worker 以刷新憑證向 Google 換發 access token，將批准版次的摘錄寫入既有私人 Drive 資料夾。LINE 回覆「歸檔已完成」。
+- Drive API 回讀到一份對應的新檔案。核對私人分享狀態、操作標記及內容後，移除臨時測試綁定，確認 Worker 使用一般入口並保留換發設定。LINE Webhook 驗簽探測回傳 HTTP 200。
+- 雲端實測驗證首次按需換發與寫入。access token 到期後再換發、資料夾查詢回 HTTP 401，以及 Google 拒絕換發的情境，均以本機替身驗證。
 
 `wrangler.jsonc` 定義 Worker 入口與 SQLite 類別。本機與雲端各自使用對應的啟動設定。
