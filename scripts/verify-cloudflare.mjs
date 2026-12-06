@@ -20,6 +20,7 @@ const state = path.join(sandbox, 'state');
 const prodState = path.join(sandbox, 'prod-state');
 const legacyState = path.join(sandbox, 'legacy-state');
 const deliveryState = path.join(sandbox, 'delivery-state');
+const replyApiState = path.join(sandbox, 'reply-api-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 let runtime;
@@ -139,6 +140,10 @@ function witnessedSend(record, message) {
     providerId: synthetic.provider, userId: synthetic.user, message };
 }
 
+function lineRequests() {
+  return [...runtime.diagnostics.matchAll(/^TEST_LINE_REPLY (.+)$/gm)].map(([, body]) => JSON.parse(body));
+}
+
 function modelRequests() {
   return runtime.diagnostics.match(/TEST_OPENAI_REQUEST/g)?.length ?? 0;
 }
@@ -184,7 +189,7 @@ function button(reply, label) {
 }
 
 try {
-  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState)]);
+  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState), mkdir(replyApiState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -193,7 +198,7 @@ try {
     build({ ...bundleOptions, entryPoints: ['examples/cloudflare-model-fixture.ts'], outfile: path.join(sandbox, 'model.mjs') }),
   ]);
   const stringBinding = (name, value) => `(name = "${name}", text = ${JSON.stringify(value)})`;
-  const config = (bundle, apiKey) => `using Workerd = import "/workerd/workerd.capnp";
+  const config = (bundle, apiKey, channelAccessToken = '') => `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
   services = [
     (name = "worker", worker = (
@@ -205,7 +210,8 @@ const config :Workerd.Config = (
         ${stringBinding('LINE_CHANNEL_SECRET', synthetic.secret)}, ${stringBinding('LINE_ACTORS', JSON.stringify({
           [synthetic.user]: 'fixture-actor', [synthetic.otherUser]: 'fixture-other-actor',
         }))}, ${stringBinding('OPENAI_MODEL', 'gpt-6-luna')},
-        ${stringBinding('OPENAI_API_KEY', apiKey)}],
+        ${stringBinding('OPENAI_API_KEY', apiKey)},
+        ${stringBinding('LINE_CHANNEL_ACCESS_TOKEN', channelAccessToken)}],
       durableObjectNamespaces = [(className = "${binding.class_name}", uniqueKey = "line-worker-verify", enableSql = true)],
       durableObjectStorage = (localDisk = "state"), globalOutbound = "model-fixture",
     )),
@@ -221,6 +227,7 @@ const config :Workerd.Config = (
   await Promise.all([
     writeFile(path.join(sandbox, 'test.capnp'), config('bundle.mjs', 'fixture-openai-key')),
     writeFile(path.join(sandbox, 'production.capnp'), config('production.mjs', '')),
+    writeFile(path.join(sandbox, 'reply-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access')),
   ]);
   await start('production.capnp', prodState);
   await checkStatus(fetch(runtime.origin + '/__verify-inbox'), 404);
@@ -230,6 +237,7 @@ const config :Workerd.Config = (
   await checkStatus(fixture('delivery'), 404);
   await checkStatus(fixture('delivery', { method: 'POST' }), 404);
   await checkStatus(fixture('expire-delivery', { method: 'POST' }), 404);
+  await checkStatus(fixture('expire-reply-token', { method: 'POST' }), 404);
   await checkStatus(fixture('expired-work', { method: 'POST' }), 404);
   await checkStatus(fixture('source-access', { method: 'DELETE' }), 404);
   await checkStatus(signed(packet(event('production-entry-only'))), 200);
@@ -388,7 +396,7 @@ const config :Workerd.Config = (
   const answer = event('delivery-answer', '讀取 source-a');
   const archiveForDelivery = event('delivery-archive', '歸檔 source-a 到 case-a');
   const drafts = await submitAndDrain(answer, archiveForDelivery);
-  assert.deepEqual(await deliveryProbe(), { deliveries: [], sends: [] });
+  assert.deepEqual(await deliveryProbe(), { deliveries: [], tokenCount: 0, sends: [] });
   const archiveDraft = draft(drafts, archiveForDelivery.webhookEventId);
   const selectForDelivery = button(archiveDraft, '選擇此案件與來源');
   const delivered = await drainDeliveries();
@@ -479,6 +487,89 @@ const config :Workerd.Config = (
   const untilRetry = waiting.alarm - Date.now();
   assert.ok(untilRetry >= 25_000 && untilRetry <= 31_000, `expected a model-wait alarm about 30 seconds ahead, got ${untilRetry} ms`);
   console.log('PASS expired work waits on a future alarm when its model is unavailable');
+  await stop();
+
+  await start('reply-api.capnp', replyApiState);
+  const apiRead = { ...event('api-read', '讀取 source-a'), replyToken: 'fixture-reply-read' };
+  const apiArchive = { ...event('api-archive', '歸檔 source-a 到 case-a'), replyToken: 'fixture-reply-archive' };
+  const apiExpired = { ...event('api-expired', '讀取 source-a'), replyToken: 'fixture-reply-expired' };
+  const modelWake = completedAlarms() + 1;
+  await checkStatus(signed(packet(apiRead, apiArchive, apiExpired)), 200);
+  await waitForAlarms(modelWake);
+  const apiDrafts = await probe();
+  const apiSelection = draft(apiDrafts, 'api-archive');
+  const apiSelect = button(apiSelection, '選擇此案件與來源');
+  assert.equal((await deliveryProbe()).tokenCount, 3);
+  await checkStatus(signed(packet({ ...apiRead, replyToken: 'fixture-reply-changed',
+    deliveryContext: { isRedelivery: true } })), 200);
+
+  await checkStatus(fixture('expire-reply-token', { method: 'POST', body: JSON.stringify('api-expired') }), 204);
+
+  const apiResults = await drainDeliveries('line-api');
+  const apiRequests = lineRequests();
+  assert.deepEqual(apiRequests, [
+    { replyToken: 'fixture-reply-read', messages: [{ type: 'text', text: '合成來源摘錄\n來源 source-a 第 1 版' }] },
+    { replyToken: 'fixture-reply-archive', messages: [{ type: 'text', text: apiSelection.question,
+      quickReply: { items: [{ type: 'action', action: apiSelection.button }] } }] },
+  ]);
+  assert.deepEqual(apiResults.deliveries.map(({ webhookEventId, state, receipt }) => ({ webhookEventId, state, receipt })), [
+    { webhookEventId: 'api-read', state: 'sent', receipt: 'receipt-fixture-reply-read' },
+    { webhookEventId: 'api-archive', state: 'sent', receipt: 'receipt-fixture-reply-archive' },
+    { webhookEventId: 'api-expired', state: 'failed', receipt: null },
+  ]);
+  assert.equal(apiResults.tokenCount, 0);
+  assert.deepEqual(apiResults.sends, []);
+  const apiSelectedButton = apiRequests[1].messages[0].quickReply.items[0].action.data;
+  assert.equal(apiSelectedButton, apiSelect);
+  const apiChosen = { ...postback('api-select', apiSelectedButton), replyToken: 'fixture-reply-select' };
+  const apiApproval = draft(await submitAndDrain(apiChosen), 'api-select');
+  const apiApprove = button(apiApproval, '批准歸檔');
+  const requestsAfterSelect = lineRequests();
+  assert.equal(requestsAfterSelect.length, 3);
+  const approvalRequest = requestsAfterSelect[2];
+  assert.equal(approvalRequest.replyToken, 'fixture-reply-select');
+  assert.equal(approvalRequest.messages[0].quickReply?.items[0].action.data, apiApprove);
+  const selectionDelivery = (await deliveryProbe()).deliveries.find(row => row.webhookEventId === 'api-select');
+  assert.equal(selectionDelivery?.state, 'sent');
+  assert.equal(selectionDelivery.receipt, 'receipt-fixture-reply-select');
+  console.log('PASS LINE reply API sends text and quick reply buttons, saves receipts, and skips expired tokens');
+
+  const apiLimited = { ...event('api-limited'), replyToken: 'fixture-reply-limited' };
+  const apiAmbiguous = { ...event('api-ambiguous'), replyToken: 'fixture-reply-ambiguous' };
+  const apiMissing = { ...event('api-missing'), replyToken: undefined };
+  const staleRedelivery = { ...event('api-stale-redelivery'), replyToken: 'fixture-reply-stale',
+    timestamp: Date.now() - 21 * 60_000, deliveryContext: { isRedelivery: true } };
+  await submitAndDrain(apiLimited, apiAmbiguous, apiMissing, staleRedelivery);
+  const apiFailures = await deliveryProbe();
+  delivery(apiFailures, 'api-limited', 'failed');
+  delivery(apiFailures, 'api-ambiguous', 'unknown');
+  delivery(apiFailures, 'api-missing', 'failed');
+  delivery(apiFailures, 'api-stale-redelivery', 'failed');
+  assert.equal(apiFailures.tokenCount, 0);
+  const requestsOnError = lineRequests();
+  assert.deepEqual(requestsOnError.slice(requestsAfterSelect.length).map(request => request.replyToken),
+    ['fixture-reply-limited', 'fixture-reply-ambiguous']);
+
+  await checkStatus(signed(packet({ ...apiAmbiguous, deliveryContext: { isRedelivery: true } })), 200);
+  await drainDeliveries('line-api');
+  assert.deepEqual(lineRequests(), requestsOnError);
+  assert.deepEqual(await deliveryProbe(), apiFailures);
+  assert.ok(!runtime.diagnostics.includes('fixture LINE error'));
+  console.log('PASS LINE rejection and ambiguity are recorded, and redelivery never retries the provider');
+
+  await setTransport('disabled');
+  const apiRevoked = { ...event('api-revoked', '讀取 source-a'), replyToken: 'fixture-reply-revoked' };
+  const revokeWake = completedAlarms() + 1;
+  await checkStatus(signed(packet(apiRevoked)), 200);
+  await waitForAlarms(revokeWake);
+  assert.equal(draft(await probe(), 'api-revoked').kind, 'answer');
+  assert.equal((await deliveryProbe()).tokenCount, 1);
+  await checkStatus(fixture('source-access', { method: 'DELETE' }), 204);
+  const revokedBeforeReply = await drainDeliveries('line-api');
+  delivery(revokedBeforeReply, 'api-revoked', 'cancelled');
+  assert.equal(revokedBeforeReply.tokenCount, 0);
+  assert.deepEqual(lineRequests(), requestsOnError);
+  console.log('PASS revoked source access cancels LINE reply and consumes its token without contacting LINE');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

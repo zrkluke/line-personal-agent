@@ -4,14 +4,18 @@ import { CaseLedger } from '../case-ledger.js';
 import type { CaseSql, SqlRow, SqlValue } from '../case-sql.js';
 import { Rejected } from '../domain.js';
 import { LineCaseWorkflow, lineCommandSchema } from '../line-case-workflow.js';
-import { LineDeliveryLedger, lineDeliverySchema, type SendReply } from '../line-delivery-ledger.js';
-import { linePostbackEvent, lineTextEvent, type LineEventKey, type LineInboxEvent } from '../line-events.js';
+import { LineDeliveryLedger, lineDeliverySchema } from '../line-delivery-ledger.js';
+import { lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
+  type LineEventKey, type LineInboxEvent } from '../line-events.js';
 import { replyDraft, type ReplyDraft } from '../line-reply.js';
 import { schema } from '../schema.js';
 import { readChannel, type WorkerEnv } from './config.js';
 import { createOpenAiModel } from './openai-model.js';
+import { createLineReplySender, replyCredential, type WorkerReplySender } from './line-messaging.js';
 
-const eventBatch = z.array(z.union([lineTextEvent.strict(), linePostbackEvent.strict()]));
+const eventBatch = z.object({ receivedAt: z.int().nonnegative(), events: z.array(receivedLineEvent) });
+const replyWindowMs = 60_000;
+const redeliveryWindowMs = 20 * 60_000;
 const firstWakeDelayMs = 2_000;
 const alarmBatchSize = 25;
 const deliveryBatchSize = 10;
@@ -30,7 +34,7 @@ type WakeMode = { modelReady: boolean; senderReady: boolean };
 
 function parseStoredEvent(payload: string) {
   try {
-    const parsed = eventBatch.element.safeParse(JSON.parse(payload));
+    const parsed = lineInboxEvent.safeParse(JSON.parse(payload));
     return parsed.success ? parsed.data : undefined;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
@@ -56,10 +60,12 @@ export class LineInboxObject {
   private readonly sql: CaseSql;
   private readonly delivery: LineDeliveryLedger;
   private readonly externalModel: ReturnType<typeof createOpenAiModel>;
+  private readonly lineSender: WorkerReplySender | undefined;
 
   constructor(ctx: { storage: Storage }, private readonly env: WorkerEnv) {
     this.storage = ctx.storage;
     this.externalModel = createOpenAiModel(env);
+    this.lineSender = createLineReplySender(env.LINE_CHANNEL_ACCESS_TOKEN);
     this.sql = {
       one: (query, ...args) => this.storage.sql.exec(query, ...args).toArray()[0],
       all: (query, ...args) => this.storage.sql.exec(query, ...args).toArray(),
@@ -74,6 +80,10 @@ export class LineInboxObject {
         event TEXT NOT NULL, completedAt INTEGER, UNIQUE (destination, webhookEventId)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(id) WHERE completedAt IS NULL;
+      CREATE TABLE IF NOT EXISTS inbox_reply_tokens (
+        inboxId INTEGER PRIMARY KEY REFERENCES inbox(id), token TEXT NOT NULL, expiresAt INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS inbox_reply_token_expiry ON inbox_reply_tokens(expiresAt);
       CREATE TABLE IF NOT EXISTS inbox_work (
         inboxId INTEGER PRIMARY KEY REFERENCES inbox(id), attempts INTEGER NOT NULL DEFAULT 0,
         attemptId TEXT, leaseUntil INTEGER, reply TEXT,
@@ -102,8 +112,8 @@ export class LineInboxObject {
     return this.externalModel;
   }
 
-  protected transport(): SendReply | undefined {
-    return undefined;
+  protected transport(): WorkerReplySender | undefined {
+    return this.lineSender;
   }
 
   private firstPending() {
@@ -125,21 +135,26 @@ export class LineInboxObject {
     const activeLease = next && next.leaseUntil !== null && next.leaseUntil > now ? next.leaseUntil : null;
     const workTime = next ? activeLease ?? now + (modelDelay ? modelWaitMs : firstWakeDelayMs) : null;
     const deliveryTime = this.delivery.nextWake(mode.senderReady, firstWakeDelayMs);
-    const time = workTime === null ? deliveryTime : deliveryTime === null ? workTime : Math.min(workTime, deliveryTime);
-    if (time === null) {
+    this.sql.write('DELETE FROM inbox_reply_tokens WHERE expiresAt<=?', now);
+    const tokenExpiry = z.int().nullable().parse(this.sql.one('SELECT MIN(expiresAt) AS expiry FROM inbox_reply_tokens')?.expiry);
+    const times = [workTime, deliveryTime, tokenExpiry].filter(time => time !== null);
+    if (times.length === 0) {
       if (current !== null) await this.storage.deleteAlarm();
       return;
     }
+    const time = Math.min(...times);
     if (current === null || current > time) await this.storage.setAlarm(time);
   }
 
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname !== '/events' || request.method !== 'POST') return new Response(null, { status: 404 });
-    const events = eventBatch.safeParse(await request.json());
-    if (!events.success) return new Response(null, { status: 400 });
+    const batch = eventBatch.safeParse(await request.json());
+    if (!batch.success) return new Response(null, { status: 400 });
+    const receiveDeadline = Math.min(batch.data.receivedAt, Date.now()) + replyWindowMs;
     try {
       await this.storage.transaction(async () => {
-        for (const event of events.data) {
+        for (const { event, replyToken, isRedelivery } of batch.data.events) {
+          const expiresAt = isRedelivery ? Math.min(receiveDeadline, event.timestamp + redeliveryWindowMs) : receiveDeadline;
           const payload = JSON.stringify(event);
           const key = [event.destination, event.webhookEventId] as const;
           const inserted = this.storage.sql.exec(`
@@ -149,6 +164,11 @@ export class LineInboxObject {
           if (inserted.rowsWritten === 0) {
             const [saved] = this.storage.sql.exec('SELECT event FROM inbox WHERE destination=? AND webhookEventId=?', ...key).toArray();
             if (saved?.event !== payload) throw new EventConflict();
+          } else if (this.lineSender && replyToken && expiresAt > Date.now()) {
+            this.sql.write(`
+              INSERT INTO inbox_reply_tokens(inboxId,token,expiresAt)
+              SELECT id,?,? FROM inbox WHERE destination=? AND webhookEventId=?
+            `, replyToken, expiresAt, ...key);
           }
           this.sql.write(`
             INSERT INTO inbox_work(inboxId) SELECT id FROM inbox WHERE destination=? AND webhookEventId=?
@@ -169,7 +189,8 @@ export class LineInboxObject {
     const sender = this.transport();
     const mode = { modelReady: model !== undefined, senderReady: sender !== undefined };
     const channel = readChannel(this.env);
-    if (sender) await this.deliverOne(sender, mode, channel);
+    let deliveries = 0;
+    if (sender && await this.deliverOne(sender, mode, channel)) deliveries++;
     const startedAt = Date.now();
     for (let count = 0; count < alarmBatchSize && Date.now() - startedAt < workLeaseMs; count++) {
       const claim = await this.claim(mode);
@@ -191,10 +212,11 @@ export class LineInboxObject {
         if (!(error instanceof Rejected || error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
       }
       if (!await this.complete(claim, draft, mode)) break;
+      if (sender && deliveries < deliveryBatchSize && await this.deliverOne(sender, mode, channel)) deliveries++;
     }
     if (sender) {
       const deliveryStartedAt = Date.now();
-      for (let count = 0; count < deliveryBatchSize && Date.now() - deliveryStartedAt < workLeaseMs; count++) {
+      for (; deliveries < deliveryBatchSize && Date.now() - deliveryStartedAt < workLeaseMs; deliveries++) {
         if (!await this.deliverOne(sender, mode, channel)) break;
       }
     }
@@ -208,15 +230,19 @@ export class LineInboxObject {
     }, new CaseLedger(this.sql, Date.now, guard), channel, guard);
   }
 
-  private async deliverOne(sender: SendReply, mode: WakeMode, channel: ReturnType<typeof readChannel>) {
-    const prepared = await this.storage.transaction(async () => {
+  private async deliverOne(sender: WorkerReplySender, mode: WakeMode, channel: ReturnType<typeof readChannel>) {
+    const attempt = await this.storage.transaction(async () => {
       const claim = this.delivery.prepareNext(this.workflow(channel));
+      const token = claim && this.sql.one(`
+        DELETE FROM inbox_reply_tokens WHERE inboxId=? RETURNING token,expiresAt
+      `, claim.candidate.id);
       await this.scheduleNext(mode);
-      return claim;
+      return claim && { claim, reply: replyCredential.safeParse(token).data };
     });
-    if (!prepared) return false;
+    if (!attempt) return false;
+    const { claim: prepared, reply } = attempt;
     if (prepared.kind === 'send') {
-      const outcome = await this.delivery.send(prepared, sender);
+      const outcome = await this.delivery.send(prepared, input => sender({ ...input, reply }));
       await this.storage.transaction(async () => {
         this.delivery.settle(prepared, outcome);
         await this.scheduleNext(mode);

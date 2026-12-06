@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { lineActionData } from '../src/line-events.js';
 
 const requestBody = z.object({
   model: z.literal('gpt-6-luna'),
@@ -10,6 +11,29 @@ const requestBody = z.object({
   messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
 });
 
+const lineReplyRequest = z.strictObject({
+  replyToken: z.string().regex(/^fixture-reply-[a-z-]+$/),
+  messages: z.tuple([z.strictObject({
+    type: z.literal('text'), text: z.string().min(1).max(5000),
+    quickReply: z.strictObject({ items: z.tuple([z.strictObject({
+      type: z.literal('action'),
+      action: z.strictObject({ type: z.literal('postback'), label: z.string().max(20), data: lineActionData }),
+    })]) }).optional(),
+  })]),
+});
+
+async function lineReply(request: Request) {
+  if (request.method !== 'POST' || request.headers.get('authorization') !== 'Bearer fixture-line-access'
+    || request.headers.get('content-type') !== 'application/json' || request.headers.has('x-line-retry-key')) {
+    return new Response(null, { status: 403 });
+  }
+  const body = lineReplyRequest.parse(await request.json());
+  console.log('TEST_LINE_REPLY ' + JSON.stringify(body));
+  if (body.replyToken === 'fixture-reply-limited') return Response.json({ message: 'fixture LINE error' }, { status: 429 });
+  if (body.replyToken === 'fixture-reply-ambiguous') return new Response(null, { status: 503 });
+  return Response.json({}, { headers: { 'x-line-request-id': 'receipt-' + body.replyToken } });
+}
+
 function toolReply(name: string, args: unknown) {
   return Response.json({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [
     { id: `fixture-${name}`, type: 'function', function: { name, arguments: JSON.stringify(args) } },
@@ -18,6 +42,7 @@ function toolReply(name: string, args: unknown) {
 
 export default {
   async fetch(request: Request) {
+    if (request.url === 'https://api.line.me/v2/bot/message/reply') return lineReply(request);
     if (request.url === 'https://redirect.invalid/fixture') console.log('TEST_OPENAI_REDIRECT_FOLLOWED');
     if (request.url !== 'https://api.openai.com/v1/chat/completions' || request.method !== 'POST'
       || request.headers.get('authorization') !== 'Bearer fixture-openai-key') {

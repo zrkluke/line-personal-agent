@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import worker, { type WorkerEnv } from '../src/cloudflare/worker.js';
 import { LineInboxObject as Inbox } from '../src/cloudflare/line-inbox-object.js';
-import type { SendReply } from '../src/line-delivery-ledger.js';
+import type { WorkerReplySender } from '../src/cloudflare/line-messaging.js';
 import { lineTextEvent } from '../src/line-events.js';
 import { replyDraft } from '../src/line-reply.js';
 
 const legacyEvents = z.tuple([lineTextEvent.strict(), lineTextEvent.strict()]);
-const transportMode = z.enum(['disabled', 'sent', 'failed', 'unknown', 'receipt-write-failure']);
+const transportMode = z.enum(['disabled', 'sent', 'failed', 'unknown', 'receipt-write-failure', 'line-api']);
 
 export class LineInboxObject extends Inbox {
   constructor(...args: ConstructorParameters<typeof Inbox>) {
@@ -30,9 +30,10 @@ export class LineInboxObject extends Inbox {
     return super.model();
   }
 
-  protected override transport(): SendReply | undefined {
+  protected override transport(): WorkerReplySender | undefined {
     const mode = transportMode.parse(this.storage.sql.exec('SELECT mode FROM fixture_transport').toArray()[0]?.mode ?? 'disabled');
     if (mode === 'disabled') return;
+    if (mode === 'line-api') return super.transport();
     return async ({ deliveryId, destination, providerId, userId, message, signal }) => {
       signal.throwIfAborted();
       this.storage.sql.exec(`
@@ -52,6 +53,7 @@ export class LineInboxObject extends Inbox {
           SELECT inbox.webhookEventId, deliveryId, state, startedAt, finishedAt, receipt
           FROM line_deliveries JOIN inbox ON inbox.id=line_deliveries.workId ORDER BY inbox.id
         `).toArray(),
+        tokenCount: this.storage.sql.exec('SELECT COUNT(*) AS count FROM inbox_reply_tokens').toArray()[0]?.count,
         sends: this.storage.sql.exec(`
           SELECT deliveryId,destination,providerId,userId,message FROM fixture_sends ORDER BY id
         `).toArray().map(({ message, ...send }) => ({ ...send, message: JSON.parse(z.string().parse(message)) })),
@@ -69,6 +71,14 @@ export class LineInboxObject extends Inbox {
         if (mode !== 'disabled') await this.storage.setAlarm(Date.now() + 100);
       });
       return new Response(null, { status: 204 });
+    }
+    if (pathname === '/test-expire-reply-token' && request.method === 'POST') {
+      const eventId = lineTextEvent.shape.webhookEventId.parse(await request.json());
+      const updated = this.storage.sql.exec(`
+        UPDATE inbox_reply_tokens SET expiresAt=1 WHERE inboxId IN (SELECT id FROM inbox WHERE webhookEventId=?)
+        RETURNING inboxId
+      `, eventId).toArray();
+      return new Response(null, { status: updated.length === 1 ? 204 : 409 });
     }
     if (pathname === '/test-expire-delivery' && request.method === 'POST') {
       const schedule = await this.storage.transaction(async () => {
@@ -163,6 +173,9 @@ export default {
       case '/__verify-delivery':
         return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
           .fetch(new Request('https://line-inbox.internal/test-delivery', request));
+      case '/__verify-expire-reply-token':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-expire-reply-token', request));
       case '/__verify-expire-delivery':
         return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
           .fetch(new Request('https://line-inbox.internal/test-expire-delivery', request));

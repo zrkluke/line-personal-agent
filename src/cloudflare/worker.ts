@@ -1,4 +1,4 @@
-import { maxBodyBytes, parseEvents } from '../line-events.js';
+import { maxBodyBytes, parseWebhookEvents } from '../line-events.js';
 import { readChannel, type WorkerEnv } from './config.js';
 
 export { LineInboxObject } from './line-inbox-object.js';
@@ -61,6 +61,7 @@ export default {
     const url = new URL(request.url);
     if (url.pathname !== '/webhook' || url.search) return respond('not_found');
     if (request.method !== 'POST') return respond('method_not_allowed');
+    const receivedAt = Date.now();
     const body = await readBody(request);
     if (typeof body === 'string') return respond(body);
     const signature = request.headers.get('x-line-signature');
@@ -71,12 +72,12 @@ export default {
       if (btoa(String.fromCharCode(...bytes)) !== signature || !await crypto.subtle.verify('HMAC', key, bytes, body)) {
         return respond('invalid_signature');
       }
-      const events = parseEvents(body, config);
+      const events = parseWebhookEvents(body, config);
       if (typeof events === 'string') return respond(events);
       if (events.length === 0) return respond('ok');
       const inbox = env.LINE_INBOX.get(env.LINE_INBOX.idFromName(config.destination));
       const result = await inbox.fetch(new Request('https://line-inbox.internal/events', {
-        method: 'POST', body: JSON.stringify(events),
+        method: 'POST', body: JSON.stringify({ receivedAt, events }),
       }));
       if (result.status === 200) return respond('ok');
       if (result.status === 409) return respond('event_conflict');

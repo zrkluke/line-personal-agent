@@ -25,9 +25,15 @@ export const lineActionPrefix = 'case-action:v1:';
 export const lineActionData = z.string().regex(/^case-action:v1:[0-9a-f]{32}$/);
 export const linePostbackEvent = lineEvent.extend({ data: lineActionData });
 
+export const lineInboxEvent = z.union([lineTextEvent.strict(), linePostbackEvent.strict()]);
+export const lineReplyToken = z.string().regex(/^[!-~]+$/);
+export const receivedLineEvent = z.object({
+  event: lineInboxEvent, replyToken: lineReplyToken.optional(), isRedelivery: z.boolean(),
+});
+
 export type LineTextEvent = z.infer<typeof lineTextEvent>;
 export type LinePostbackEvent = z.infer<typeof linePostbackEvent>;
-export type LineInboxEvent = LineTextEvent | LinePostbackEvent;
+export type LineInboxEvent = z.infer<typeof lineInboxEvent>;
 export type LineEventKey = { destination: string; webhookEventId: string };
 export type LineEventKind = 'text' | 'postback';
 
@@ -52,12 +58,21 @@ const eventHeader = z.object({
   postback: z.unknown().optional(),
   webhookEventId: z.unknown().optional(),
   timestamp: z.unknown().optional(),
+  replyToken: z.unknown().optional(),
+  deliveryContext: z.unknown().optional(),
 });
 const sourceHeader = z.object({ type: tag, userId: z.unknown().optional() });
 const messageHeader = z.object({ type: tag, id: z.unknown().optional(), text: z.unknown().optional() });
 const postbackHeader = z.object({ data: z.string() });
+const redeliveryContext = z.object({ isRedelivery: z.literal(true) });
 
-export function parseEvents(body: Uint8Array, config: WebhookConfig): LineInboxEvent[] | 'invalid_body' | 'wrong_destination' {
+export function parseEvents(body: Uint8Array, config: WebhookConfig) {
+  const events = parseWebhookEvents(body, config);
+  return typeof events === 'string' ? events : events.map(({ event }) => event);
+}
+
+export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig):
+  z.infer<typeof receivedLineEvent>[] | 'invalid_body' | 'wrong_destination' {
   let decoded: unknown;
   try {
     decoded = JSON.parse(utf8.decode(body));
@@ -68,7 +83,7 @@ export function parseEvents(body: Uint8Array, config: WebhookConfig): LineInboxE
   if (!packet.success) return 'invalid_body';
   if (packet.data.destination !== config.destination) return 'wrong_destination';
 
-  const events: LineInboxEvent[] = [];
+  const events: z.infer<typeof receivedLineEvent>[] = [];
   for (const raw of packet.data.events) {
     const event = eventHeader.safeParse(raw);
     if (!event.success) return 'invalid_body';
@@ -87,6 +102,8 @@ export function parseEvents(body: Uint8Array, config: WebhookConfig): LineInboxE
     const actor = config.actorsByLineUserId.get(user.data);
     if (actor === undefined) continue;
 
+    const replyToken = lineReplyToken.safeParse(event.data.replyToken).data;
+    const isRedelivery = redeliveryContext.safeParse(event.data.deliveryContext).success;
     const identity = {
       destination: config.destination,
       providerId: config.providerId,
@@ -101,7 +118,7 @@ export function parseEvents(body: Uint8Array, config: WebhookConfig): LineInboxE
       if (!postback.data.data.startsWith(lineActionPrefix)) continue;
       const normalized = linePostbackEvent.safeParse({ ...identity, data: postback.data.data });
       if (!normalized.success) return 'invalid_body';
-      events.push(normalized.data);
+      events.push({ event: normalized.data, replyToken, isRedelivery });
       continue;
     }
     const message = messageHeader.safeParse(event.data.message);
@@ -109,7 +126,7 @@ export function parseEvents(body: Uint8Array, config: WebhookConfig): LineInboxE
     if (message.data.type !== 'text') continue;
     const normalized = lineTextEvent.safeParse({ ...identity, messageId: message.data.id, text: message.data.text });
     if (!normalized.success) return 'invalid_body';
-    events.push(normalized.data);
+    events.push({ event: normalized.data, replyToken, isRedelivery });
   }
   return events;
 }

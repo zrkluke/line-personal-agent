@@ -1,6 +1,6 @@
 # Cloudflare Workers 本機測試版
 
-這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存並模擬交付回覆。Node.js 和 Workers 共用案件、按鈕、批准與交付規則。本機測試使用 OpenAI 介接程式，並以本機服務替代 API。案件與傳送端使用測試替身。實際 LINE 傳送與 Drive 歸檔仍待整合。
+這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存並模擬交付回覆。Node.js 和 Workers 共用案件、按鈕、批准與交付規則。本機測試使用 OpenAI 介接程式，並以本機服務替代 API。案件使用合成資料，LINE Reply API 由本機替身接收。實際 LINE 連線與 Drive 歸檔仍待驗證。
 
 ## 重跑驗證
 
@@ -16,7 +16,7 @@ npm run test:cloudflare
 npm run test:cloudflare -- C:/path/to/workerd.exe
 ```
 
-測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 只把預期的 OpenAI 請求交給本機替身，其餘出站請求一律拒絕。測試結束會清除臨時目錄。
+測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 只把預期的 OpenAI 與 LINE Reply API 請求交給本機替身，其餘出站請求一律拒絕。測試結束會清除臨時目錄。
 
 ## OpenAI 模型設定
 
@@ -42,7 +42,13 @@ Workers 用 `OPENAI_MODEL` 指定支援 Chat Completions 工具呼叫的模型�
 
 - 本機模型替身核對端點、假金鑰、模型名、工具及輸出上限。限流或重新導向會保存未完成草稿，下一筆事件仍可使用模型。
 
-## 派送與交付紀錄
+## LINE 回覆與交付紀錄
+
+Worker 使用 `LINE_CHANNEL_ACCESS_TOKEN` secret 啟用 LINE Reply API。啟用後，首次通過驗簽的事件會短存 reply token，效期從收件時間起算，最多一分鐘。重送事件沿用原收件，無法換 token 或延長期限。如果首次成功收到的就是重送事件，另以事件發生後 20 分鐘為上限。未配置 secret 時，Workers 仍會保存草稿，當時的收件也不會保存 reply token。[LINE Reply API](https://developers.line.biz/en/reference/messaging-api/nojs/#send-reply-message)
+
+派送交易建立 `sending` 時，同時取出並刪除 token。無權派送時直接刪除，逾期 token 由 alarm 清理。回覆用文字訊息，可附選案或批准的快速回覆按鈕。缺少或過期的 token 會記為 `failed`。LINE 明確拒絕也會記為 `failed`，無法確認是否受理則記為 `unknown`。HTTP 200 時保存 `X-Line-Request-Id` 作為受理回執。[LINE 快速回覆](https://developers.line.biz/en/docs/messaging-api/using-quick-reply/)
+
+本機測試使用假 channel access token。驗證涵蓋文字、按鈕、回執、缺少或過期的 token、撤權，以及結果不明後的 webhook 重送。這些狀態都不會改走 Push API。
 
 派送前讀回原始已驗簽事件，重新核對收件者、案件權限、來源版本、提案期限與按鈕。重驗、記錄 `sending` 和排定進一步喚醒同交易提交，之後才呼叫傳送端。受理時保存回執，撤權時取消，確認未送出時記錄失敗。無法確認結果，或受理後尚未保存回執就中斷時，保留待核對狀態，不自動重送。
 

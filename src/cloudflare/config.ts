@@ -6,6 +6,7 @@ export interface WorkerEnv extends OpenAiBindings {
   LINE_DESTINATION: string;
   LINE_PROVIDER_ID: string;
   LINE_CHANNEL_SECRET: string;
+  LINE_CHANNEL_ACCESS_TOKEN?: string;
   LINE_ACTORS: string;
   LINE_INBOX: {
     idFromName(name: string): object;
