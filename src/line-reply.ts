@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { caseListPageSize } from './case-registry.js';
 import { archiveSelection, attachmentChoice, caseId, eventId, operation, proposal, source } from './domain.js';
 import { lineActionData } from './line-events.js';
 
@@ -10,6 +11,11 @@ export const replyDraft = z.discriminatedUnion('kind', [
     archiveCandidate: archiveSelection.pick({ caseId: true, sourceId: true, sourceVersion: true }).optional(),
     button: button.optional() }),
   z.object({ kind: z.literal('answer'), source }),
+  z.object({ kind: z.literal('case-command-help'), issue: z.enum(['register-usage', 'list-usage', 'folder-unavailable']) }),
+  z.object({ kind: z.literal('case-registered'), caseId }),
+  z.object({ kind: z.literal('case-registration-confirm'), requestId: eventId, button }),
+  z.object({ kind: z.literal('case-list'), ids: z.array(caseId).max(caseListPageSize),
+    next: z.object({ after: caseId, button }).optional() }),
   attachmentChoice.extend({ kind: z.literal('attachment'), choices: z.array(z.object({ caseId, button })).max(10),
     next: z.object({ after: caseId, button }).optional() }),
   z.object({ kind: z.literal('attachment-unavailable'), reselection: z.literal(true).optional() }),

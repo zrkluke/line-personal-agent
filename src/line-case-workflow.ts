@@ -3,6 +3,7 @@ import type { LanguageModel } from 'ai';
 import { z } from 'zod';
 import { assess, assessRejection } from './agent.js';
 import type { CaseLedger } from './case-ledger.js';
+import { caseListPageSize, CaseRegistry, parseCaseCommand } from './case-registry.js';
 import type { CaseSql } from './case-sql.js';
 import { approval, archiveSelection, attachmentChoice, caseId, eventId, Rejected, request,
   type AttachmentChoice, type CaseId, type OperationKey, type Proposal, type ProposalId, type SourceId } from './domain.js';
@@ -13,6 +14,8 @@ import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
 import { isArchiveCloseText, LineRejections, rejectionReason, rejectionReasonPrefix } from './line-rejections.js';
 
 const command = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('register-another-case'), requestId: eventId }),
+  z.object({ kind: z.literal('case-list-next'), after: caseId }),
   archiveSelection.omit({ actorId: true, eventId: true, intent: true }).extend({ kind: z.literal('select') }),
   approval.omit({ actorId: true, eventId: true }).extend({
     kind: z.literal('approve'), driveExcerpt: z.literal(true).optional(), driveFile: z.literal(true).optional(),
@@ -27,6 +30,7 @@ export type LineChannel = {
   destination: string;
   providerId: string;
   actorsByLineUserId: ReadonlyMap<string, string>;
+  caseFolderId?: string;
 };
 
 function requestId(key: LineEventKey) {
@@ -40,6 +44,12 @@ const operationText = {
   succeeded: '歸檔已完成。',
   failed: '歸檔未完成。',
   unknown: '歸檔結果待核對。',
+};
+
+const caseHelp = {
+  'register-usage': '請填寫案別、客戶及案由。例：//登記案號 民事 範例客戶甲 侵權行為。可在最後加「｜法院案號」和正式案號。',
+  'list-usage': '請直接輸入 //已登記案號。',
+  'folder-unavailable': '尚未設定案件的私人 Drive 資料夾，暫時無法登記。',
 };
 
 const reasonInstruction = '請直接回覆原因。';
@@ -68,6 +78,7 @@ export interface LineEventsReader {
 export class LineCaseWorkflow {
   private readonly channel: LineChannel;
   private readonly rejections: LineRejections;
+  private readonly registry: CaseRegistry;
 
   constructor(private readonly sql: CaseSql, readonly inbox: LineEventsReader, private readonly cases: CaseLedger,
     channel: LineChannel, private readonly assertCurrent?: () => void,
@@ -75,6 +86,7 @@ export class LineCaseWorkflow {
     private readonly now = Date.now) {
     this.channel = { ...channel, actorsByLineUserId: new Map(channel.actorsByLineUserId) };
     this.rejections = new LineRejections(sql, cases, now, assertCurrent);
+    this.registry = new CaseRegistry(sql, now, assertCurrent);
   }
 
   private requireEvent<T extends LineInboxEvent>(event: T | undefined): T {
@@ -105,6 +117,7 @@ export class LineCaseWorkflow {
   private buttonData(data: string, kind: Command['kind']): LineButton {
     const labels = {
       select: '選擇此案件與來源', approve: '批准歸檔', reject: '拒絕',
+      'register-another-case': '確認另立一案', 'case-list-next': '下一頁案件',
       'select-attachment': '選這案', 'attachment-next': '更多案件',
     } satisfies Record<Command['kind'], string>;
     return {
@@ -193,8 +206,30 @@ export class LineCaseWorkflow {
     return { ...replacement, ...this.proposalButtons(event, replacement.proposal) };
   }
 
+  private caseList(event: LineInboxEvent, after: CaseId | null = null): Extract<ReplyDraft, { kind: 'case-list' }> {
+    const found = this.registry.list(event.actorId, after);
+    const ids = found.slice(0, caseListPageSize);
+    const cursor = ids.at(-1);
+    const next = found.length > ids.length && cursor
+      ? { after: cursor, button: this.button(event, { kind: 'case-list-next', after: cursor }) } : undefined;
+    return { kind: 'case-list', ids, next };
+  }
+
+  private processCaseCommand(event: LineTextEvent, input: NonNullable<ReturnType<typeof parseCaseCommand>>):
+    Extract<ReplyDraft, { kind: 'case-list' | 'case-command-help' | 'case-registered' | 'case-registration-confirm' }> {
+    if (input.kind === 'list') return this.caseList(event);
+    if (input.kind !== 'register') return { kind: 'case-command-help', issue: input.kind };
+    const folder = this.channel.caseFolderId;
+    if (!folder) return { kind: 'case-command-help', issue: 'folder-unavailable' };
+    const result = this.registry.submit(requestId(event), event, input.details, folder);
+    if (result.kind === 'case-registered') return result;
+    return { ...result, button: this.button(event, { kind: 'register-another-case', requestId: result.requestId }) };
+  }
+
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
     const event = this.requireEvent(this.inbox.text(key));
+    const caseCommand = parseCaseCommand(event.text);
+    if (caseCommand) return this.processCaseCommand(event, caseCommand);
     if (isArchiveCloseText(event.text)) {
       return this.rejections.close(event, requestId(event), event.text.trim())
         ? { kind: 'rejection-guidance' as const }
@@ -209,7 +244,11 @@ export class LineCaseWorkflow {
       revision: result.revision, ...result.archiveCandidate }) };
   }
 
-  isRejectionReason(event: LineTextEvent) {
+  handlesTextWithoutModel(event: LineTextEvent) {
+    return parseCaseCommand(event.text) !== undefined || this.isRejectionReason(event);
+  }
+
+  private isRejectionReason(event: LineTextEvent) {
     return isArchiveCloseText(event.text) || rejectionReasonPrefix.test(event.text.trim())
       || this.rejections.acceptsReason(event, requestId(event));
   }
@@ -246,6 +285,8 @@ export class LineCaseWorkflow {
   processPostback(key: LineEventKey) {
     const event = this.requireEvent(this.inbox.postback(key));
     const action = this.loadCommand(event, event.data);
+    if (action.kind === 'register-another-case') return this.registry.confirm(action.requestId, event, this.channel.caseFolderId);
+    if (action.kind === 'case-list-next') return this.caseList(event, action.after);
     const identity = { actorId: event.actorId, eventId: event.data };
     if (action.kind === 'reject') {
       return this.rejections.start(event, action) === 'busy'
@@ -288,6 +329,29 @@ export class LineCaseWorkflow {
       : kind === 'file' ? this.inbox.file?.(key) : this.inbox.postback(key));
     if (event.userId !== userId) throw new Rejected('收件者已失效');
     switch (draft.kind) {
+      case 'case-command-help':
+        return { text: caseHelp[draft.issue] };
+      case 'case-registered': {
+        const [entry] = this.registry.visibleEntries(event.actorId, [draft.caseId]);
+        if (!entry) throw new Rejected('案件已無法查閱');
+        return { text: `已登記案件 ${entry.name}\n內部案件 ID ${entry.caseId}\n法院案號 ${entry.courtNumber ?? '尚未登記'}` };
+      }
+      case 'case-registration-confirm': {
+        const { category, client, matter, courtNumber } = this.registry.confirmation(draft.requestId, event, this.channel.caseFolderId);
+        const fields = [category, client, matter].join('・');
+        return { text: `請確認要另立一案。\n${fields}\n法院案號 ${courtNumber ?? '尚未登記'}`,
+          button: this.buttonForReply(event, draft.button, { kind: 'register-another-case', requestId: draft.requestId }) };
+      }
+      case 'case-list': {
+        const entries = this.registry.visibleEntries(event.actorId, draft.ids);
+        const lines = entries.map(({ name, caseId, courtNumber }) => {
+          const title = name.length > 200 ? name.slice(0, 199).toWellFormed() + '…' : name;
+          return `${title}\n內部案件 ID ${caseId}\n法院案號 ${courtNumber ?? '尚未登記'}`;
+        });
+        const text = lines.join('\n\n') || '這一頁沒有可查閱的案件。';
+        return draft.next ? { text, button: this.buttonForReply(event, draft.next.button,
+          { kind: 'case-list-next', after: draft.next.after }) } : { text };
+      }
       case 'answer': {
         const current = this.cases.sourceForReply(event.actorId, draft.source);
         return { text: `${current.excerpt}\n來源 ${current.sourceId} 第 ${current.version} 版` };

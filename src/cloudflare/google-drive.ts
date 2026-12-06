@@ -1,8 +1,7 @@
 import { z } from 'zod';
-import type { archiveResult, OperationKey, Source } from '../domain.js';
+import { driveFileId as fileId, type archiveResult, type OperationKey, type Source } from '../domain.js';
 import type { DriveAccess } from './google-oauth.js';
 
-const fileId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const folderMetadata = z.object({
   id: fileId,
   mimeType: z.literal('application/vnd.google-apps.folder'),

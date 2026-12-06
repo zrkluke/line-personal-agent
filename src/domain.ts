@@ -7,6 +7,7 @@ export const sourceId = id.brand<'SourceId'>();
 export const eventId = id.brand<'EventId'>();
 export const proposalId = id.brand<'ProposalId'>();
 export const operationKey = id.brand<'OperationKey'>();
+export const driveFileId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const version = z.number().int().positive();
 export type ActorId = z.infer<typeof actorId>;
 export type CaseId = z.infer<typeof caseId>;

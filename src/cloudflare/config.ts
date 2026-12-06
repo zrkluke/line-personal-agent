@@ -9,6 +9,7 @@ export interface WorkerEnv extends OpenAiBindings, GoogleDriveBindings {
   LINE_CHANNEL_SECRET: string;
   LINE_CHANNEL_ACCESS_TOKEN?: string;
   LINE_ACTORS: string;
+  LINE_CASE_DRIVE_FOLDER_ID?: string;
   LINE_INBOX: {
     idFromName(name: string): object;
     get(id: object): { fetch(request: Request): Promise<Response> };

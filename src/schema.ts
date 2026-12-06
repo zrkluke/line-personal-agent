@@ -1,3 +1,4 @@
+import { caseRegistrySchema } from './case-registry.js';
 import { lineAttachmentSchema } from './line-attachments.js';
 
 export const schema = `
@@ -59,4 +60,5 @@ export const schema = `
     selectionEventId TEXT UNIQUE REFERENCES events
   ) STRICT;
   ${lineAttachmentSchema}
+  ${caseRegistrySchema}
 `;

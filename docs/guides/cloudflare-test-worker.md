@@ -72,6 +72,12 @@ Worker 用 `files.create` 上傳該版摘錄，成功後保存 Drive 檔案 ID�
 
 Google 對外部 OAuth 應用程式的「測試中」狀態發出效期 7 天的 Drive refresh token。到期或撤銷後，須重新取得 Google 授權並更新 Worker secret。 [Google OAuth 權杖效期](https://developers.google.com/identity/protocols/oauth2#expiration)
 
+## LINE 登記與查詢案件
+
+- 測試 Worker 設定 `LINE_CASE_DRIVE_FOLDER_ID`，填入既有且已授權的私人 Drive 資料夾 ID。登記會存下這個既有目的地。歸檔前，Worker 仍會檢查該資料夾是否由授權帳號擁有、未共用且可寫入。
+- 以白名單 LINE 帳號私訊 `//登記案號 民事 範例客戶甲 侵權行為`。可在末尾加 `｜法院案號 115年度訴字第123號`。缺少必填欄位時會回覆用法。同一事件重送沿用原案件。相同資料的新指令會提示確認是否另立一案。
+- `//已登記案號` 只列出目前有權查閱的案件，分別顯示內部案件 ID 與法院案號。新案只授權給登記者。收到附件後，仍須先選案，再另行按「批准歸檔」。
+
 ## LINE 檔案附件本機驗證
 
 - Workers 接收已驗簽、白名單使用者私訊的 LINE 檔案。背景工作優先用訊息 ID 取得原檔，核對實際大小後把原檔與 SHA-256 暫存在 Durable Object。首版本機範圍為 1 MiB 以內的檔案，原檔暫存 15 分鐘。取得失敗時請使用者重新傳送。 [LINE 取得附件](https://developers.line.biz/en/reference/messaging-api/nojs/#get-content)

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { LanguageModel } from 'ai';
 import { CaseLedger } from '../case-ledger.js';
 import type { CaseSql, SqlRow, SqlValue } from '../case-sql.js';
-import { Rejected, type OperationKey } from '../domain.js';
+import { driveFileId, Rejected, type OperationKey } from '../domain.js';
 import { attachmentMetadata, isLineFileUnsent, lineFileSource, recordLineFileUnsend, storeLineAttachment } from '../line-attachments.js';
 import { LineCaseWorkflow, lineCommandSchema } from '../line-case-workflow.js';
 import { LineDeliveryLedger, lineDeliverySchema } from '../line-delivery-ledger.js';
@@ -148,7 +148,7 @@ export class LineInboxObject {
 
   private waitsForModel(mode: WakeMode, event: LineInboxEvent | undefined, attempts: number) {
     return !mode.modelReady && event && 'text' in event && attempts < maxModelAttempts
-      && !this.workflow(readChannel(this.env)).isRejectionReason(event);
+      && !this.workflow(readChannel(this.env)).handlesTextWithoutModel(event);
   }
 
   private async scheduleNext(mode: WakeMode, initialIntake = false) {
@@ -296,11 +296,12 @@ export class LineInboxObject {
   }
 
   private workflow(channel: ReturnType<typeof readChannel>, guard?: () => void) {
+    const caseFolderId = this.driveArchive ? driveFileId.safeParse(this.env.LINE_CASE_DRIVE_FOLDER_ID).data : undefined;
     return new LineCaseWorkflow(this.sql, {
       text: key => this.readEvent(key, lineTextEvent),
       postback: key => this.readEvent(key, linePostbackEvent),
       file: key => this.readEvent(key, lineFileEvent),
-    }, new CaseLedger(this.sql, Date.now, guard), channel, guard,
+    }, new CaseLedger(this.sql, Date.now, guard), caseFolderId ? { ...channel, caseFolderId } : channel, guard,
     this.driveArchive ? (key, proposal, userId) => this.driveQueue.enqueue(key, proposal, userId) : undefined);
   }
 

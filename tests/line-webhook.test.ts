@@ -300,6 +300,91 @@ test('LINE 按鈕與文字共用事件去重，跨種類或內容衝突時回滾
   assert.equal(db.prepare('SELECT count(*) AS n FROM line_postbacks').get()?.n, 1);
 });
 
+test('LINE 登記案號重送不建新案、同內容須確認另案，清單送出前重查權限', async t => {
+  const db = memoryDb(t);
+  const clock = { now: 1_765_000_000_010 };
+  const channel = { ...config, caseFolderId: 'synthetic-private-folder' };
+  const actions = new LineCaseActions(db, channel, () => clock.now);
+  seed(db);
+  const send = await start(t, db);
+  const key = (webhookEventId: string) => ({ destination: config.destination, webhookEventId });
+  const text = '//登記案號 民事 合成客戶 追加補件說明';
+  const first = textEvent('register-first', text);
+  assert.equal((await send(packet(first, textEvent('register-incomplete', '//登記案號 民事 合成客戶')))).status, 200);
+  assert.deepEqual(await actions.processText(key('register-incomplete')), { kind: 'case-command-help', issue: 'register-usage' });
+  assert.deepEqual(await new LineCaseActions(db, config).processText(key('register-first')),
+    { kind: 'case-command-help', issue: 'folder-unavailable' });
+
+  const saved = await actions.processText(key('register-first'));
+  assert.equal(saved.kind, 'case-registered');
+  assert.equal((await send(packet({ ...first, deliveryContext: { isRedelivery: true } }))).status, 200);
+  assert.deepEqual(await new LineCaseActions(db, channel, () => clock.now).processText(key('register-first')), saved);
+  assert.equal(db.prepare('SELECT destination FROM cases WHERE caseId=?').get(saved.caseId)?.destination, channel.caseFolderId);
+  const originalReply = actions.messageForDelivery(key('register-first'), 'text', 'synthetic-user', saved);
+  assert.match(originalReply.text, /內部案件 ID case-.+\n法院案號 尚未登記/);
+  assert.doesNotMatch(originalReply.text, /synthetic-private-folder/);
+
+  const duplicate = key('register-second');
+  assert.equal((await send(packet(textEvent(duplicate.webhookEventId, text)))).status, 200);
+  const prompt = await actions.processText(duplicate);
+  assert.equal(prompt.kind, 'case-registration-confirm');
+  const confirmation = actions.messageForDelivery(duplicate, 'text', 'synthetic-user', prompt);
+  assert.equal(confirmation.button?.label, '確認另立一案');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM case_registrations WHERE caseId IS NOT NULL').get()?.n, 1);
+
+  assert.equal((await send(packet(postbackEvent('register-intruder', prompt.button.data, 'synthetic-user-b'),
+    postbackEvent('register-confirm', prompt.button.data), postbackEvent('register-confirm-again', prompt.button.data)))).status, 200);
+  assert.throws(() => actions.processPostback(key('register-intruder')), Rejected);
+  const movedFolder = new LineCaseActions(db, { ...channel, caseFolderId: 'another-folder' }, () => clock.now);
+  assert.throws(() => movedFolder.processPostback(key('register-confirm')), /另案確認已失效/);
+  const another = actions.processPostback(key('register-confirm'));
+  assert.equal(another.kind, 'case-registered');
+  assert.notEqual(another.caseId, saved.caseId);
+  assert.deepEqual(actions.processPostback(key('register-confirm-again')), another);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM case_registrations WHERE caseId IS NOT NULL').get()?.n, 2);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+
+  assert.equal((await send(packet(textEvent('register-list', '//已登記案號'),
+    { ...textEvent('register-list-other', '//已登記案號'), source: { type: 'user', userId: 'synthetic-user-b' } }))).status, 200);
+  const list = await actions.processText(key('register-list'));
+  const other = await actions.processText(key('register-list-other'));
+  assert.equal(list.kind, 'case-list');
+  assert.ok(list.ids.includes(saved.caseId) && list.ids.includes(another.caseId));
+  assert.equal(other.kind, 'case-list');
+  assert.ok(!other.ids.includes(saved.caseId) && !other.ids.includes(another.caseId));
+  db.prepare("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId=?").run(saved.caseId);
+  const visible = actions.messageForDelivery(key('register-list'), 'text', 'synthetic-user', list).text;
+  assert.ok(visible.includes(another.caseId) && !visible.includes(saved.caseId));
+  assert.throws(() => actions.messageForDelivery(key('register-first'), 'text', 'synthetic-user', saved), Rejected);
+  assert.throws(() => actions.messageForDelivery(key('register-list'), 'text', 'synthetic-user-b', list), Rejected);
+
+  db.exec(`
+    INSERT INTO cases VALUES ('legacy-registration','民事・舊案合成客戶・補件','synthetic-private-folder');
+    INSERT INTO case_access VALUES ('lawyer-a','legacy-registration');
+  `);
+  assert.equal((await send(packet(textEvent('register-legacy', '//登記案號 民事 舊案合成客戶 補件')))).status, 200);
+  assert.equal((await actions.processText(key('register-legacy'))).kind, 'case-registration-confirm');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM case_registrations WHERE caseId IS NOT NULL').get()?.n, 2);
+
+  for (let index = 0; index < 10; index++) {
+    const id = 'long-legacy-' + index;
+    db.prepare('INSERT INTO cases VALUES (?,?,?)').run(id, '長檔名測試'.repeat(300), 'synthetic-private-folder');
+    db.prepare("INSERT INTO case_access VALUES ('lawyer-a',?)").run(id);
+  }
+  const firstPageKey = key('register-paged-list');
+  assert.equal((await send(packet(textEvent(firstPageKey.webhookEventId, '//已登記案號')))).status, 200);
+  const firstPage = await actions.processText(firstPageKey);
+  assert.equal(firstPage.kind, 'case-list');
+  assert.equal(firstPage.ids.length, 10);
+  const pageMessage = actions.messageForDelivery(firstPageKey, 'text', 'synthetic-user', firstPage);
+  assert.ok(pageMessage.text.length < 5000 && pageMessage.text.includes('…'));
+  assert.ok(pageMessage.button);
+  assert.equal((await send(packet(postbackEvent('register-next-page', pageMessage.button.data)))).status, 200);
+  const nextPage = actions.processPostback(key('register-next-page'));
+  assert.equal(nextPage.kind, 'case-list');
+  assert.ok(nextPage.ids.length > 0 && nextPage.ids.every(id => !firstPage.ids.includes(id)));
+});
+
 test('已驗簽 LINE 拒絕只限提案操作者，直接回不用歸檔即可結束且重送不問模型', async t => {
   const db = memoryDb(t);
   const channel = { ...config, actorsByLineUserId: new Map([

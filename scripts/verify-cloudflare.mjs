@@ -27,6 +27,7 @@ const attachmentState = path.join(sandbox, 'attachment-state');
 const rejectionState = path.join(sandbox, 'rejection-state');
 const replacementState = path.join(sandbox, 'replacement-state');
 const closeState = path.join(sandbox, 'close-state');
+const registrationState = path.join(sandbox, 'registration-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 const bytes = [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a];
@@ -265,7 +266,7 @@ function setDriveFolder(folder) {
 try {
   await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState),
     mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState),
-    mkdir(rejectionState), mkdir(replacementState), mkdir(closeState)]);
+    mkdir(rejectionState), mkdir(replacementState), mkdir(closeState), mkdir(registrationState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -291,7 +292,8 @@ const config :Workerd.Config = (
         ${stringBinding('GOOGLE_DRIVE_ACCESS_TOKEN', driveRefreshToken ? 'fixture-never-use-static' : '')},
         ${stringBinding('GOOGLE_OAUTH_CLIENT_ID', 'fixture-drive-client')},
         ${stringBinding('GOOGLE_OAUTH_CLIENT_SECRET', 'fixture-drive-client-secret')},
-        ${stringBinding('GOOGLE_DRIVE_REFRESH_TOKEN', driveRefreshToken)}],
+        ${stringBinding('GOOGLE_DRIVE_REFRESH_TOKEN', driveRefreshToken)},
+        ${stringBinding('LINE_CASE_DRIVE_FOLDER_ID', driveRefreshToken ? 'fixture-folder-registration' : '')}],
       durableObjectNamespaces = [(className = "${binding.class_name}", uniqueKey = "line-worker-verify", enableSql = true)],
       durableObjectStorage = (localDisk = "state"), globalOutbound = "model-fixture",
     )),
@@ -1092,6 +1094,65 @@ const config :Workerd.Config = (
   assert.deepEqual(driveBinaryUploads(), []);
   assert.equal(modelRequests(), 1);
   console.log('PASS direct closure needs no model, blocks old approval, and sends later attachments to case selection');
+  await stop();
+
+  await start('attachment-api.capnp', registrationState);
+  await drainDeliveries('line-api');
+  await checkStatus(fixture('attachment-cases', { method: 'POST' }), 204);
+  const registrationText = '//登記案號 民事 本機合成客戶 合成送件｜法院案號 115年度訴字第123號';
+  const caseName = '民事・本機合成客戶・合成送件';
+  const initialCommand = { ...event('registration-command', registrationText), replyToken: 'fixture-reply-registration-command' };
+  const initialCase = await attachmentAction(initialCommand);
+  const registered = draft(initialCase, 'registration-command');
+  assert.equal(registered.kind, 'case-registered');
+  assert.match(lineMessage('registration-command')?.text, /已登記案件 民事・本機合成客戶・合成送件[\s\S]*法院案號 115年度訴字第123號/);
+  assert.deepEqual(initialCase.operations, []);
+  assert.deepEqual(driveFolderReads(), []);
+  await stop();
+
+  await start('attachment-api.capnp', registrationState);
+  const redelivery = { ...initialCommand, deliveryContext: { isRedelivery: true } };
+  await checkStatus(signed(packet(redelivery)), 200);
+  const lists = await attachmentAction(
+    { ...event('registration-list', '//已登記案號'), replyToken: 'fixture-reply-registration-list' },
+    { ...event('registration-foreign-list', '//已登記案號'), replyToken: 'fixture-reply-registration-foreign-list',
+      source: { type: 'user', userId: synthetic.otherUser } },
+  );
+  assert.equal(draft(lists, 'registration-list').ids.filter(id => id === registered.caseId).length, 1);
+  assert.match(lineMessage('registration-list')?.text, /內部案件 ID case-.+\n法院案號 115年度訴字第123號/);
+  assert.equal(lineMessage('registration-list')?.text.split(caseName).length - 1, 1);
+  assert.doesNotMatch(lineMessage('registration-list')?.text, /fixture-folder-registration/);
+  assert.match(lineMessage('registration-foreign-list')?.text, /其他帳號專用案/);
+  assert.doesNotMatch(lineMessage('registration-foreign-list')?.text, /本機合成客戶|115年度訴字/);
+
+  const confirmation = await attachmentAction({
+    ...event('registration-duplicate', registrationText), replyToken: 'fixture-reply-registration-duplicate',
+  });
+  assert.equal(draft(confirmation, 'registration-duplicate').kind, 'case-registration-confirm');
+  const [registerAnother] = actionsIn('registration-duplicate');
+  assert.equal(registerAnother.label, '確認另立一案');
+  const rejectedDuplicate = await attachmentAction(drivePostback('registration-foreign-confirm', registerAnother.data, synthetic.otherUser));
+  assert.equal(draft(rejectedDuplicate, 'registration-foreign-confirm').kind, 'unfinished');
+
+  const registrationFile = fileEvent('registration-file');
+  const foreignFile = { ...fileEvent('registration-foreign-file'), source: { type: 'user', userId: synthetic.otherUser } };
+  await attachmentAction(registrationFile, foreignFile);
+  assert.deepEqual(pickCards('registration-foreign-file').map(card => card.title), ['其他帳號專用案']);
+  const matchingCases = pickCards('registration-file').filter(card => card.title === caseName);
+  assert.equal(matchingCases.length, 1);
+  const selectedRegistration = await attachmentAction(drivePostback('registration-file-select', matchingCases[0].action.data));
+  const newProposal = draft(selectedRegistration, 'registration-file-select').proposal;
+  assert.equal(newProposal.caseId, registered.caseId);
+  assert.deepEqual(selectedRegistration.operations, []);
+  assert.deepEqual(driveBinaryUploads(), []);
+  const [registrationApproval] = actionsIn('registration-file-select');
+  const registrationArchived = await attachmentAction(drivePostback('registration-file-approve', registrationApproval.data),
+    drivePostback('registration-file-repeat-approve', registrationApproval.data));
+  assert.equal(registrationArchived.operations.length, 1);
+  assert.equal(registrationArchived.operations[0].state, 'succeeded');
+  assert.deepEqual(driveBinaryUploads().map(file => [file.metadata.parents, file.bytes]), [[['fixture-folder-registration'], bytes]]);
+  assert.equal(modelRequests(), 0);
+  console.log('PASS signed LINE registration deduplicates, stays private to its actor, and requires separate attachment approval');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);
