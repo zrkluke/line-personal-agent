@@ -9,6 +9,7 @@ import { linePostbackEvent, lineTextEvent, type LineEventKey, type LineInboxEven
 import { replyDraft, type ReplyDraft } from '../line-reply.js';
 import { schema } from '../schema.js';
 import { readChannel, type WorkerEnv } from './config.js';
+import { createOpenAiModel } from './openai-model.js';
 
 const eventBatch = z.array(z.union([lineTextEvent.strict(), linePostbackEvent.strict()]));
 const firstWakeDelayMs = 2_000;
@@ -54,9 +55,11 @@ export class LineInboxObject {
   protected readonly storage: Storage;
   private readonly sql: CaseSql;
   private readonly delivery: LineDeliveryLedger;
+  private readonly externalModel: ReturnType<typeof createOpenAiModel>;
 
   constructor(ctx: { storage: Storage }, private readonly env: WorkerEnv) {
     this.storage = ctx.storage;
+    this.externalModel = createOpenAiModel(env);
     this.sql = {
       one: (query, ...args) => this.storage.sql.exec(query, ...args).toArray()[0],
       all: (query, ...args) => this.storage.sql.exec(query, ...args).toArray(),
@@ -96,7 +99,7 @@ export class LineInboxObject {
   }
 
   protected model(): Exclude<LanguageModel, string> | undefined {
-    return undefined;
+    return this.externalModel;
   }
 
   protected transport(): SendReply | undefined {

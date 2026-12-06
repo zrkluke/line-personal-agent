@@ -1,4 +1,3 @@
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
 import worker, { type WorkerEnv } from '../src/cloudflare/worker.js';
 import { LineInboxObject as Inbox } from '../src/cloudflare/line-inbox-object.js';
@@ -6,47 +5,8 @@ import type { SendReply } from '../src/line-delivery-ledger.js';
 import { lineTextEvent } from '../src/line-events.js';
 import { replyDraft } from '../src/line-reply.js';
 
-const testModelRequest = z.object({
-  messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
-});
 const legacyEvents = z.tuple([lineTextEvent.strict(), lineTextEvent.strict()]);
 const transportMode = z.enum(['disabled', 'sent', 'failed', 'unknown', 'receipt-write-failure']);
-
-function toolReply(name: string, args: unknown) {
-  return Response.json({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [
-    { id: `fixture-${name}`, type: 'function', function: { name, arguments: JSON.stringify(args) } },
-  ] }, finish_reason: 'tool_calls' }] });
-}
-
-const provider = createOpenAICompatible({
-  name: 'workerd-fixture',
-  baseURL: 'https://model.invalid/v1',
-  async fetch(input, init) {
-    if (String(input) !== 'https://model.invalid/v1/chat/completions' || init?.method !== 'POST'
-      || typeof init.body !== 'string') throw new Error('Unexpected fixture model request');
-    const { messages } = testModelRequest.parse(JSON.parse(init.body));
-    const text = z.string().parse(messages.find(message => message.role === 'user')?.content);
-    const toolResults = messages.filter(message => message.role === 'tool').map(message => message.content);
-    if (text.startsWith('歸檔')) {
-      if (toolResults.length === 0) return toolReply('findCases', { query: 'case-a' });
-      if (toolResults.length === 1 && String(toolResults[0]).includes('合成案件甲')) {
-        return toolReply('readSource', { sourceId: 'source-a' });
-      }
-      if (toolResults.length === 2 && String(toolResults[1]).includes('合成來源摘錄')) {
-        return toolReply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' });
-      }
-      throw new Error('Unexpected archive tool results');
-    }
-    if (text.startsWith('讀取')) {
-      if (toolResults.length === 0) return toolReply('readSource', { sourceId: 'source-a' });
-      if (toolResults.length === 1 && String(toolResults[0]).includes('合成來源摘錄')) {
-        return toolReply('finishReply', { reply: { kind: 'answer', sourceId: 'source-a', version: 1 } });
-      }
-      throw new Error('Unexpected source tool results');
-    }
-    return toolReply('finishReply', { reply: { kind: 'ask' } });
-  },
-});
 
 export class LineInboxObject extends Inbox {
   constructor(...args: ConstructorParameters<typeof Inbox>) {
@@ -67,7 +27,7 @@ export class LineInboxObject extends Inbox {
 
   protected override model() {
     if (this.storage.sql.exec('SELECT 1 FROM fixture_model_disabled').toArray().length) return;
-    return provider.chatModel('fixture-model');
+    return super.model();
   }
 
   protected override transport(): SendReply | undefined {

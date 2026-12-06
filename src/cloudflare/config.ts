@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { webhookConfig } from '../line-events.js';
+import type { OpenAiBindings } from './openai-model.js';
 
-export interface WorkerEnv {
+export interface WorkerEnv extends OpenAiBindings {
   LINE_DESTINATION: string;
   LINE_PROVIDER_ID: string;
   LINE_CHANNEL_SECRET: string;

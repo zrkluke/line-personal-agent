@@ -1,6 +1,6 @@
 # Cloudflare Workers 本機測試版
 
-這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存並模擬交付回覆。Node.js 和 Workers 共用案件、按鈕、批准與交付規則。模型、案件與傳送端由本機測試入口注入。公開入口仍待配置外部模型、實際 LINE 傳送及 Drive 歸檔。
+這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存並模擬交付回覆。Node.js 和 Workers 共用案件、按鈕、批准與交付規則。本機測試使用 OpenAI 介接程式，並以本機服務替代 API。案件與傳送端使用測試替身。實際 LINE 傳送與 Drive 歸檔仍待整合。
 
 ## 重跑驗證
 
@@ -16,7 +16,17 @@ npm run test:cloudflare
 npm run test:cloudflare -- C:/path/to/workerd.exe
 ```
 
-測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 的 outbound service 會攔截外部連線。測試結束會清除臨時目錄。
+測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 只把預期的 OpenAI 請求交給本機替身，其餘出站請求一律拒絕。測試結束會清除臨時目錄。
+
+## OpenAI 模型設定
+
+Workers 用 `OPENAI_MODEL` 指定支援 Chat Completions 工具呼叫的模型，並從 Worker secret `OPENAI_API_KEY` 讀取金鑰。填入模型 ID 和金鑰後，Worker 才會呼叫模型。若缺少設定，文字事件會留在待處理佇列。
+
+用 GPT‑6 Luna 測試時，設定 `OPENAI_MODEL=gpt-6-luna`。Luna 在 Chat Completions 使用工具時，介接程式會送出 `reasoning_effort: "none"`。
+
+模型請求只送往 OpenAI 的固定端點，收到重新導向時結束本輪呼叫。每次呼叫沿用 600 token 輸出上限，包含推理 token，並傳送 `store: false`。[OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
+本機測試自動注入合成金鑰與模型名稱。真模型測試須另行確認模型、用量額度與資料政策，並先用合成案件驗證。 [部署架構](deployment-architecture.md)
 
 ## 驗證範圍
 
@@ -26,9 +36,11 @@ npm run test:cloudflare -- C:/path/to/workerd.exe
 - 重開 workerd 後，在第一次向 Durable Object 查詢前，兩次自然 alarm 已處理 32 筆事件並保存草稿。再次送入相同事件，完成時間不變。
 - 透過同一個 Agent 循環讀取來源、核對案件並保存選案按鈕。使用者選案後才建立待批准提案，獨立批准後才入列歸檔工作。完成答覆、補問與操作狀態都保存為待送草稿。
 - 跨帳號使用按鈕會被拒絕，來源改版後不能用舊選案建立提案。重複點批准及 webhook 重送均只有一筆歸檔工作。
-- 用舊版資料庫狀態重啟後，未完成事件會產生草稿，已完成事件保留原紀錄。缺少模型時保存的文字，在切換成本機模型後會由既有 alarm 自行處理。
+- 用舊版資料庫狀態重啟後，未完成事件會產生草稿，已完成事件保留原紀錄。缺少模型時保存的文字，在配好模型後會由既有 alarm 自行處理。
 
 接收事件和排定 alarm 使用同一筆儲存交易。每個 Durable Object 依入列順序處理，領取時排定租約到期的恢復時間。模型呼叫在交易外執行。工作者必須持有有效租約才能保存案件異動、按鈕與回覆。草稿和事件完成狀態同交易提交。升級時只替尚未完成的舊收件補上工作。隊首需要模型時，若模型尚未配置，會保留待辦並延後喚醒。[SQLite 交易](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#transaction) · [Alarms](https://developers.cloudflare.com/durable-objects/api/alarms/)
+
+- 本機模型替身核對端點、假金鑰、模型名、工具及輸出上限。限流或重新導向會保存未完成草稿，下一筆事件仍可使用模型。
 
 ## 派送與交付紀錄
 

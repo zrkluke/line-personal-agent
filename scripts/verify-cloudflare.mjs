@@ -139,6 +139,10 @@ function witnessedSend(record, message) {
     providerId: synthetic.provider, userId: synthetic.user, message };
 }
 
+function modelRequests() {
+  return runtime.diagnostics.match(/TEST_OPENAI_REQUEST/g)?.length ?? 0;
+}
+
 function completedAlarms() {
   return runtime.diagnostics.match(/TEST_ALARM_COMPLETED/g)?.length ?? 0;
 }
@@ -186,34 +190,38 @@ try {
   await Promise.all([
     build({ ...bundleOptions, entryPoints: ['examples/cloudflare-test-worker.ts'], outfile: path.join(sandbox, 'bundle.mjs') }),
     build({ ...bundleOptions, entryPoints: [wrangler.main], outfile: path.join(sandbox, 'production.mjs') }),
+    build({ ...bundleOptions, entryPoints: ['examples/cloudflare-model-fixture.ts'], outfile: path.join(sandbox, 'model.mjs') }),
   ]);
   const stringBinding = (name, value) => `(name = "${name}", text = ${JSON.stringify(value)})`;
-  const config = `using Workerd = import "/workerd/workerd.capnp";
+  const config = (bundle, apiKey) => `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
   services = [
     (name = "worker", worker = (
-      modules = [(name = "worker.mjs", esModule = embed "bundle.mjs")],
+      modules = [(name = "worker.mjs", esModule = embed "${bundle}")],
       compatibilityDate = ${JSON.stringify(wrangler.compatibility_date)},
       compatibilityFlags = ${JSON.stringify(wrangler.compatibility_flags)},
       bindings = [(name = "LINE_INBOX", durableObjectNamespace = "${binding.class_name}"),
         ${stringBinding('LINE_DESTINATION', synthetic.destination)}, ${stringBinding('LINE_PROVIDER_ID', synthetic.provider)},
         ${stringBinding('LINE_CHANNEL_SECRET', synthetic.secret)}, ${stringBinding('LINE_ACTORS', JSON.stringify({
           [synthetic.user]: 'fixture-actor', [synthetic.otherUser]: 'fixture-other-actor',
-        }))}],
+        }))}, ${stringBinding('OPENAI_MODEL', 'gpt-6-luna')},
+        ${stringBinding('OPENAI_API_KEY', apiKey)}],
       durableObjectNamespaces = [(className = "${binding.class_name}", uniqueKey = "line-worker-verify", enableSql = true)],
-      durableObjectStorage = (localDisk = "state"), globalOutbound = "blocked",
+      durableObjectStorage = (localDisk = "state"), globalOutbound = "model-fixture",
     )),
     (name = "state", disk = (path = ".", writable = true)),
-    (name = "blocked", worker = (
-      serviceWorkerScript = "addEventListener('fetch', e => e.respondWith(new Response('egress blocked', {status: 403})))",
+    (name = "model-fixture", worker = (
+      modules = [(name = "model.mjs", esModule = embed "model.mjs")],
       compatibilityDate = "2026-04-30",
     )),
     (name = "internet", network = (allow = [], deny = ["0.0.0.0/0", "::/0"])),
   ],
   sockets = [(name = "test", address = "127.0.0.1:0", http = (), service = "worker")],
 );`;
-  await writeFile(path.join(sandbox, 'test.capnp'), config);
-  await writeFile(path.join(sandbox, 'production.capnp'), config.replace('embed "bundle.mjs"', 'embed "production.mjs"'));
+  await Promise.all([
+    writeFile(path.join(sandbox, 'test.capnp'), config('bundle.mjs', 'fixture-openai-key')),
+    writeFile(path.join(sandbox, 'production.capnp'), config('production.mjs', '')),
+  ]);
   await start('production.capnp', prodState);
   await checkStatus(fetch(runtime.origin + '/__verify-inbox'), 404);
   await checkStatus(fetch(runtime.origin + '/__verify-legacy-inbox', { method: 'POST' }), 404);
@@ -226,6 +234,7 @@ const config :Workerd.Config = (
   await checkStatus(fixture('source-access', { method: 'DELETE' }), 404);
   await checkStatus(signed(packet(event('production-entry-only'))), 200);
   await sleep(3_000);
+  assert.equal(modelRequests(), 0);
   await stop();
   console.log('PASS the Wrangler entrypoint accepts signed events and excludes test endpoints');
 
@@ -274,7 +283,7 @@ const config :Workerd.Config = (
   assert.ok(completed.rows.every(row => Number.isSafeInteger(row.completedAt)));
   assert.equal(completed.alarm, null);
   assert.equal(completed.drafts.length, 32);
-  for (const message of [original, ...extra]) assert.equal(draft(completed, message.webhookEventId).kind, 'ask');
+  for (const message of [original, ...extra]) assert.equal(draft(completed, message.webhookEventId).kind, 'ask', runtime.diagnostics);
   assert.deepEqual(draft(completed, clicks.webhookEventId), { kind: 'unfinished' });
   await checkStatus(signed(packet(original, clicks, ...extra)), 200);
   assert.deepEqual(await probe(), completed);
@@ -359,7 +368,20 @@ const config :Workerd.Config = (
   assert.equal(recovered.drafts.length, 1);
   assert.equal(draft(recovered, 'production-entry-only').kind, 'ask');
   assert.equal(recovered.alarm, null);
-  console.log('PASS work deferred without a model resumes on its alarm when a model becomes available');
+  assert.equal(modelRequests(), 1);
+  console.log('PASS work deferred without a model resumes on its alarm when OpenAI is configured');
+
+  const rateLimited = event('openai-rate-limit', '模擬模型供應商限流');
+  const redirected = event('openai-redirect', '模擬模型供應商重新導向');
+  const followup = event('openai-followup');
+  const modelOutcome = await submitAndDrain(rateLimited, redirected, followup);
+  assert.deepEqual(draft(modelOutcome, rateLimited.webhookEventId), { kind: 'unfinished' });
+  assert.deepEqual(draft(modelOutcome, redirected.webhookEventId), { kind: 'unfinished' });
+  assert.equal(draft(modelOutcome, followup.webhookEventId).kind, 'ask', runtime.diagnostics);
+  assert.equal(modelRequests(), 4);
+  assert.ok(!runtime.diagnostics.includes('provider-private-fixture'));
+  assert.ok(!runtime.diagnostics.includes('TEST_OPENAI_REDIRECT_FOLLOWED'));
+  console.log('PASS provider errors and redirects produce unfinished drafts without replaying or redirecting the request');
   await stop();
 
   await start('test.capnp', deliveryState);

@@ -1,0 +1,57 @@
+import { z } from 'zod';
+
+const requestBody = z.object({
+  model: z.literal('gpt-6-luna'),
+  reasoning_effort: z.literal('none'),
+  max_completion_tokens: z.literal(600),
+  max_tokens: z.undefined().optional(),
+  store: z.literal(false),
+  tools: z.array(z.object({ function: z.object({ name: z.string() }) })),
+  messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
+});
+
+function toolReply(name: string, args: unknown) {
+  return Response.json({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [
+    { id: `fixture-${name}`, type: 'function', function: { name, arguments: JSON.stringify(args) } },
+  ] }, finish_reason: 'tool_calls' }] });
+}
+
+export default {
+  async fetch(request: Request) {
+    if (request.url === 'https://redirect.invalid/fixture') console.log('TEST_OPENAI_REDIRECT_FOLLOWED');
+    if (request.url !== 'https://api.openai.com/v1/chat/completions' || request.method !== 'POST'
+      || request.headers.get('authorization') !== 'Bearer fixture-openai-key') {
+      return new Response('egress blocked', { status: 403 });
+    }
+    const { messages, tools } = requestBody.parse(await request.json());
+    const text = z.string().parse(messages.find(message => message.role === 'user')?.content);
+    console.log('TEST_OPENAI_REQUEST');
+    const toolResults = messages.filter(message => message.role === 'tool').map(message => message.content);
+    const reply = (name: string, args: unknown) => {
+      if (!tools.some(tool => tool.function.name === name)) throw new Error('Expected model tool missing');
+      return toolReply(name, args);
+    };
+    if (text === '模擬模型供應商限流') {
+      return Response.json({ error: { message: 'provider-private-fixture' } }, { status: 429 });
+    }
+    if (text === '模擬模型供應商重新導向') return Response.redirect('https://redirect.invalid/fixture', 307);
+    if (text.startsWith('歸檔')) {
+      if (toolResults.length === 0) return reply('findCases', { query: 'case-a' });
+      if (toolResults.length === 1 && String(toolResults[0]).includes('合成案件甲')) {
+        return reply('readSource', { sourceId: 'source-a' });
+      }
+      if (toolResults.length === 2 && String(toolResults[1]).includes('合成來源摘錄')) {
+        return reply('checkArchiveTarget', { sourceId: 'source-a', targetCaseId: 'case-a' });
+      }
+      throw new Error('Unexpected archive tool results');
+    }
+    if (text.startsWith('讀取')) {
+      if (toolResults.length === 0) return reply('readSource', { sourceId: 'source-a' });
+      if (toolResults.length === 1 && String(toolResults[0]).includes('合成來源摘錄')) {
+        return reply('finishReply', { reply: { kind: 'answer', sourceId: 'source-a', version: 1 } });
+      }
+      throw new Error('Unexpected source tool results');
+    }
+    return reply('finishReply', { reply: { kind: 'ask' } });
+  },
+};
