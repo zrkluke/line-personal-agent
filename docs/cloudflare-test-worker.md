@@ -1,6 +1,6 @@
-# Cloudflare Workers 本機測試版
+# Cloudflare Workers 測試版
 
-這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存並模擬交付回覆。Node.js 和 Workers 共用案件、按鈕、批准與交付規則。本機測試使用 OpenAI 介接程式，並以本機服務替代 API。案件使用合成資料，LINE Reply API 由本機替身接收。實際 LINE 連線與 Drive 歸檔仍待驗證。
+這個測試版驗證 LINE 事件從 Workers 進入 SQLite Durable Object，再由 alarm 執行案件查詢、選案與批准，保存並模擬交付回覆。Node.js 和 Workers 共用案件、按鈕、批准與交付規則。本機測試使用 OpenAI 介接程式，並以本機服務替代 API。案件使用合成資料，LINE Reply API 由本機替身接收。測試頻道已完成一則真實 LINE 私訊的收發驗證。
 
 ## 重跑驗證
 
@@ -54,4 +54,11 @@ Worker 使用 `LINE_CHANNEL_ACCESS_TOKEN` secret 啟用 LINE Reply API。啟用�
 
 同一個 alarm 管理案件待辦、可派送草稿與傳送中紀錄的到期檢查。未配置傳送端時保留待送草稿，等下一個有效事件或本機啟動訊號喚醒。已在傳送中的紀錄即使傳送端無法使用，也會按租約到期時間恢復。
 
-`wrangler.jsonc` 已定義 Worker 入口與 SQLite 類別，預設關閉公開 `workers.dev` 及預覽網址。本輪只執行本機 workerd。Cloudflare 帳號上的綁定、CPU、免費用量和實際 LINE 連線須另行驗證。
+## 2026-12-06 雲端部署與 LINE 實測
+
+- 以提交 `ff9e626` 部署測試 Worker 到 Cloudflare Workers Free，使用 SQLite Durable Object。測試 Worker 啟用 `workers.dev`，預覽網址維持關閉。LINE 與 OpenAI 憑證由 Worker Secrets 注入。
+- LINE 測試頻道的 Webhook URL 指向 Worker 的 `/webhook`。部署後，LINE 對該網址的 Verify 回傳 HTTP 200，設定回讀也確認 Use webhook 已啟用。
+- 測試帳號私訊一則合成歸檔問題。Workers 收到簽章 Webhook 並回 HTTP 200，背景處理後，LINE 聊天畫面收到補問，要求提供案件編號或其他可辨識線索。
+- 本次實測涵蓋真實 LINE 收件與文字回覆。選案按鈕和批准流程已通過本機模擬，真實 Drive 歸檔待驗證。
+
+`wrangler.jsonc` 定義 Worker 入口與 SQLite 類別。本機與雲端各自使用對應的啟動設定。
