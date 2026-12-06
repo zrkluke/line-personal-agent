@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { LanguageModel } from 'ai';
 import { CaseLedger } from '../case-ledger.js';
 import type { CaseSql, SqlRow, SqlValue } from '../case-sql.js';
-import { Rejected } from '../domain.js';
+import { Rejected, type OperationKey } from '../domain.js';
 import { LineCaseWorkflow, lineCommandSchema } from '../line-case-workflow.js';
 import { LineDeliveryLedger, lineDeliverySchema } from '../line-delivery-ledger.js';
 import { lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
@@ -10,6 +10,8 @@ import { lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
 import { replyDraft, type ReplyDraft } from '../line-reply.js';
 import { schema } from '../schema.js';
 import { readChannel, type WorkerEnv } from './config.js';
+import { DriveArchiveQueue, driveArchiveSchema } from './drive-archive-queue.js';
+import { createDriveArchive } from './google-drive.js';
 import { createOpenAiModel } from './openai-model.js';
 import { createLineReplySender, replyCredential, type WorkerReplySender } from './line-messaging.js';
 
@@ -59,6 +61,8 @@ export class LineInboxObject {
   protected readonly storage: Storage;
   private readonly sql: CaseSql;
   private readonly delivery: LineDeliveryLedger;
+  private readonly driveQueue: DriveArchiveQueue;
+  private readonly driveArchive: ReturnType<typeof createDriveArchive>;
   private readonly externalModel: ReturnType<typeof createOpenAiModel>;
   private readonly lineSender: WorkerReplySender | undefined;
 
@@ -66,6 +70,7 @@ export class LineInboxObject {
     this.storage = ctx.storage;
     this.externalModel = createOpenAiModel(env);
     this.lineSender = createLineReplySender(env.LINE_CHANNEL_ACCESS_TOKEN);
+    this.driveArchive = createDriveArchive(env.GOOGLE_DRIVE_ACCESS_TOKEN);
     this.sql = {
       one: (query, ...args) => this.storage.sql.exec(query, ...args).toArray()[0],
       all: (query, ...args) => this.storage.sql.exec(query, ...args).toArray(),
@@ -106,6 +111,8 @@ export class LineInboxObject {
     `);
     this.storage.sql.exec(lineDeliverySchema('inbox_work'));
     this.delivery = new LineDeliveryLedger(this.sql, { destination: env.LINE_DESTINATION, providerId: env.LINE_PROVIDER_ID });
+    this.storage.sql.exec(driveArchiveSchema);
+    this.driveQueue = new DriveArchiveQueue(this.sql);
   }
 
   protected model(): Exclude<LanguageModel, string> | undefined {
@@ -126,6 +133,7 @@ export class LineInboxObject {
 
   private async scheduleNext(mode: WakeMode, initialIntake = false) {
     this.delivery.recoverExpired();
+    this.driveQueue.recoverExpired();
     const current = await this.storage.getAlarm();
     const next = this.firstPending();
     const event = next && parseStoredEvent(next.event);
@@ -135,9 +143,10 @@ export class LineInboxObject {
     const activeLease = next && next.leaseUntil !== null && next.leaseUntil > now ? next.leaseUntil : null;
     const workTime = next ? activeLease ?? now + (modelDelay ? modelWaitMs : firstWakeDelayMs) : null;
     const deliveryTime = this.delivery.nextWake(mode.senderReady, firstWakeDelayMs);
+    const archiveTime = this.driveQueue.nextWake(this.driveArchive !== undefined, firstWakeDelayMs);
     this.sql.write('DELETE FROM inbox_reply_tokens WHERE expiresAt<=?', now);
     const tokenExpiry = z.int().nullable().parse(this.sql.one('SELECT MIN(expiresAt) AS expiry FROM inbox_reply_tokens')?.expiry);
-    const times = [workTime, deliveryTime, tokenExpiry].filter(time => time !== null);
+    const times = [workTime, deliveryTime, archiveTime, tokenExpiry].filter(time => time !== null);
     if (times.length === 0) {
       if (current !== null) await this.storage.deleteAlarm();
       return;
@@ -190,6 +199,7 @@ export class LineInboxObject {
     const mode = { modelReady: model !== undefined, senderReady: sender !== undefined };
     const channel = readChannel(this.env);
     let deliveries = 0;
+    let archived = false;
     if (sender && await this.deliverOne(sender, mode, channel)) deliveries++;
     const startedAt = Date.now();
     for (let count = 0; count < alarmBatchSize && Date.now() - startedAt < workLeaseMs; count++) {
@@ -212,8 +222,12 @@ export class LineInboxObject {
         if (!(error instanceof Rejected || error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
       }
       if (!await this.complete(claim, draft, mode)) break;
+      if (!archived && draft.kind === 'recorded') {
+        archived = await this.archiveOne(mode, channel, draft.operation.operationKey);
+      }
       if (sender && deliveries < deliveryBatchSize && await this.deliverOne(sender, mode, channel)) deliveries++;
     }
+    if (!archived) await this.archiveOne(mode, channel);
     if (sender) {
       const deliveryStartedAt = Date.now();
       for (; deliveries < deliveryBatchSize && Date.now() - deliveryStartedAt < workLeaseMs; deliveries++) {
@@ -227,7 +241,25 @@ export class LineInboxObject {
     return new LineCaseWorkflow(this.sql, {
       text: key => this.readEvent(key, lineTextEvent),
       postback: key => this.readEvent(key, linePostbackEvent),
-    }, new CaseLedger(this.sql, Date.now, guard), channel, guard);
+    }, new CaseLedger(this.sql, Date.now, guard), channel, guard,
+    this.driveArchive ? (key, proposal, userId) => this.driveQueue.enqueue(key, proposal, userId) : undefined);
+  }
+
+  private async archiveOne(mode: WakeMode, channel: ReturnType<typeof readChannel>, preferred?: OperationKey) {
+    const archive = this.driveArchive;
+    if (!archive) return false;
+    const claim = await this.storage.transaction(async () => {
+      const work = this.driveQueue.claimNext(channel, preferred);
+      await this.scheduleNext(mode);
+      return work;
+    });
+    if (!claim) return false;
+    const outcome = await archive(claim.operationKey, claim.destination, () => this.driveQueue.sourceForUpload(claim, channel));
+    await this.storage.transaction(async () => {
+      this.driveQueue.settle(claim, outcome);
+      await this.scheduleNext(mode);
+    });
+    return true;
   }
 
   private async deliverOne(sender: WorkerReplySender, mode: WakeMode, channel: ReturnType<typeof readChannel>) {

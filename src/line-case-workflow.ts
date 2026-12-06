@@ -4,13 +4,13 @@ import { z } from 'zod';
 import { assess } from './agent.js';
 import type { CaseLedger } from './case-ledger.js';
 import type { CaseSql } from './case-sql.js';
-import { approval, archiveSelection, Rejected, request, type Proposal } from './domain.js';
+import { approval, archiveSelection, Rejected, request, type OperationKey, type Proposal, type ProposalId } from './domain.js';
 import { lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineInboxEvent, type LineTextEvent, type LinePostbackEvent } from './line-events.js';
 import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
 
 const command = z.discriminatedUnion('kind', [
   archiveSelection.omit({ actorId: true, eventId: true, intent: true }).extend({ kind: z.literal('select') }),
-  approval.omit({ actorId: true, eventId: true }).extend({ kind: z.literal('approve') }),
+  approval.omit({ actorId: true, eventId: true }).extend({ kind: z.literal('approve'), driveExcerpt: z.literal(true).optional() }),
 ]);
 type Command = z.infer<typeof command>;
 
@@ -50,7 +50,8 @@ export class LineCaseWorkflow {
   private readonly channel: LineChannel;
 
   constructor(private readonly sql: CaseSql, readonly inbox: LineEventsReader, private readonly cases: CaseLedger,
-    channel: LineChannel, private readonly assertCurrent?: () => void) {
+    channel: LineChannel, private readonly assertCurrent?: () => void,
+    private readonly queueDriveArchive?: (key: OperationKey, proposal: ProposalId, userId: string) => void) {
     this.channel = { ...channel, actorsByLineUserId: new Map(channel.actorsByLineUserId) };
   }
 
@@ -101,8 +102,13 @@ export class LineCaseWorkflow {
     return this.buttonData(button.data, intended.kind);
   }
 
+  private approvalAction(proposal: Proposal): Command {
+    return { kind: 'approve', proposalId: proposal.proposalId, revision: proposal.revision,
+      driveExcerpt: this.queueDriveArchive ? true : undefined };
+  }
+
   private approvalButton(event: LineInboxEvent, proposal: Proposal) {
-    return this.button(event, { kind: 'approve', proposalId: proposal.proposalId, revision: proposal.revision });
+    return this.button(event, this.approvalAction(proposal));
   }
 
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
@@ -126,7 +132,10 @@ export class LineCaseWorkflow {
     const action = this.loadCommand(event, event.data);
     const identity = { actorId: event.actorId, eventId: event.data };
     if (action.kind === 'approve') {
-      const operation = this.cases.approve({ ...identity, proposalId: action.proposalId, revision: action.revision });
+      const queue = this.queueDriveArchive;
+      if (action.driveExcerpt !== (queue ? true : undefined)) throw new Rejected('批准方式已變更');
+      const operation = this.cases.approve({ ...identity, proposalId: action.proposalId, revision: action.revision },
+        queue && ((key, proposal) => queue(key, proposal, event.userId)));
       return { kind: 'recorded' as const, operation };
     }
     const selected = this.cases.selectArchive({ ...identity, intent: 'propose-archive', requestEventId: action.requestEventId,
@@ -153,11 +162,15 @@ export class LineCaseWorkflow {
       }
       case 'pending': {
         const p = this.cases.proposalForReply(event.actorId, draft.proposal);
-        return { text: `待批准歸檔\n案件 ${p.caseId}，來源 ${p.sourceId} 第 ${p.sourceVersion} 版\n目的地 ${p.destination}`,
-          button: this.buttonForReply(event, draft.button, { kind: 'approve', proposalId: p.proposalId, revision: p.revision }) };
+        const title = this.queueDriveArchive ? '待批准歸檔｜將把此版本的來源摘錄存成 Google Drive 文字檔' : '待批准歸檔';
+        return { text: `${title}\n案件 ${p.caseId}，來源 ${p.sourceId} 第 ${p.sourceVersion} 版\n目的地 ${p.destination}`,
+          button: this.buttonForReply(event, draft.button, this.approvalAction(p)) };
       }
       case 'recorded': {
         const current = this.cases.operationForReply(event.actorId, draft.operation.operationKey);
+        if (this.queueDriveArchive && (current.state === 'prepared' || current.state === 'dispatching')) {
+          return { text: operationText[current.state] + '可再次按「批准歸檔」查看進度。' };
+        }
         return { text: operationText[current.state] };
       }
       case 'unfinished':

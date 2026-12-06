@@ -47,6 +47,23 @@ export class LineInboxObject extends Inbox {
 
   override async fetch(request: Request) {
     const pathname = new URL(request.url).pathname;
+    if (pathname === '/test-drive-folder' && request.method === 'POST') {
+      const folder = z.enum(['fixture-folder-ambiguous', 'fixture-folder-shared', 'fixture-folder-slow',
+        'fixture-folder-interrupted']).parse(await request.json());
+      this.storage.sql.exec("UPDATE cases SET destination=? WHERE caseId='case-a'", folder);
+      if (folder === 'fixture-folder-interrupted') this.storage.sql.exec(`
+        CREATE TRIGGER fixture_fail_drive_receipt BEFORE UPDATE ON operations
+        WHEN NEW.state='succeeded' BEGIN SELECT RAISE(ABORT, 'Fixture Drive receipt write failed'); END
+      `);
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === '/test-expire-drive' && request.method === 'POST') {
+      await this.storage.transaction(async () => {
+        this.storage.sql.exec('UPDATE drive_archive_jobs SET leaseUntil=1 WHERE leaseUntil IS NOT NULL');
+        await this.storage.setAlarm(Date.now() + 2_000);
+      });
+      return new Response(null, { status: 204 });
+    }
     if (pathname === '/test-delivery' && request.method === 'GET') {
       return Response.json({
         deliveries: this.storage.sql.exec(`
@@ -144,6 +161,7 @@ export class LineInboxObject extends Inbox {
       `).toArray().map(({ reply, ...row }) => ({ ...row, reply: replyDraft.parse(JSON.parse(z.string().parse(reply))) })),
       proposals: this.storage.sql.exec('SELECT COUNT(*) AS count FROM proposals').toArray()[0]?.count,
       operations: this.storage.sql.exec('SELECT operationKey,state FROM operations ORDER BY operationKey').toArray(),
+      archiveReceipts: this.storage.sql.exec('SELECT operationKey,receipt FROM operations WHERE receipt IS NOT NULL').toArray(),
       alarm: await this.storage.getAlarm(),
     });
   }
@@ -185,6 +203,12 @@ export default {
       case '/__verify-source-access':
         return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
           .fetch(new Request('https://line-inbox.internal/test-source-access', request));
+      case '/__verify-drive-folder':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-drive-folder', request));
+      case '/__verify-expire-drive':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-expire-drive', request));
       case '/__verify-egress':
         return fetch('https://external.invalid/test');
       default:

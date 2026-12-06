@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { script } from '../examples/synthetic.js';
 import { assess } from '../src/agent.js';
-import { Rejected, request, type Archive } from '../src/domain.js';
+import { DriveArchiveQueue, driveArchiveSchema } from '../src/cloudflare/drive-archive-queue.js';
+import { actorId, Rejected, request, type Archive } from '../src/domain.js';
+import { nodeCaseSql } from '../src/node-case-sql.js';
 import { click, propose, setup, startWorker, turn } from './helpers.js';
 
 test('同一事件重開後取回不可變提案，批准後重播回操作狀態', async t => {
@@ -200,6 +202,34 @@ for (const reason of ['撤權', '過期']) {
     }]);
   });
 }
+
+test('Drive 送出前可採另一個仍有效的 Drive 批准，舊批准無法代用', async t => {
+  const { db, service, clock } = setup(t);
+  clock.now = Date.now();
+  db.exec(driveArchiveSchema);
+  const sql = nodeCaseSql(db);
+  const queue = new DriveArchiveQueue(sql);
+  const channel = {
+    destination: 'fixture-bot', providerId: 'fixture-provider',
+    actorsByLineUserId: new Map([['user-a', actorId.parse('lawyer-a')], ['user-b', actorId.parse('lawyer-b')]]),
+  };
+
+  const legacy = await propose(service);
+  const operation = service.approve(click(legacy));
+  assert.equal(sql.transaction(() => queue.claimNext(channel)), undefined);
+  const first = await propose(service, 'drive-first', 'lawyer-b');
+  service.approve({ ...click(first), eventId: 'drive-approve-b' }, (key, p) => queue.enqueue(key, p, 'user-b'));
+  const claim = sql.transaction(() => queue.claimNext(channel));
+  assert.ok(claim);
+  assert.equal(claim.operationKey, operation.operationKey);
+  db.exec("DELETE FROM case_access WHERE actorId='lawyer-b' AND caseId='case-a'");
+  assert.equal(queue.sourceForUpload(claim, channel), undefined);
+
+  const second = await propose(service, 'drive-second', 'lawyer-a');
+  service.approve({ ...click(second), eventId: 'drive-approve-a' }, (key, p) => queue.enqueue(key, p, 'user-a'));
+  assert.equal(queue.sourceForUpload(claim, channel)?.version, second.sourceVersion);
+  assert.equal(sql.transaction(() => queue.claimNext(channel)), undefined);
+});
 
 test('派送被擋後，只有新的有效批准事件可重新排入', async t => {
   const { db, service } = setup(t);

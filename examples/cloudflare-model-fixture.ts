@@ -34,6 +34,37 @@ async function lineReply(request: Request) {
   return Response.json({}, { headers: { 'x-line-request-id': 'receipt-' + body.replyToken } });
 }
 
+async function drive(request: Request, url: URL) {
+  if (request.headers.get('authorization') !== 'Bearer fixture-drive-access') return new Response(null, { status: 403 });
+  if (request.method === 'GET' && url.pathname.startsWith('/drive/v3/files/')) {
+    const id = url.pathname.split('/').at(-1);
+    z.string().regex(/^fixture-folder-[a-z]+$/).parse(id);
+    z.literal('id,mimeType,shared,ownedByMe,trashed,driveId,capabilities(canAddChildren)').parse(url.searchParams.get('fields'));
+    console.log('TEST_DRIVE_FOLDER ' + id);
+    if (id === 'fixture-folder-slow') await new Promise(resolve => setTimeout(resolve, 1500));
+    return Response.json({ id, mimeType: 'application/vnd.google-apps.folder', trashed: false, ownedByMe: true,
+      shared: id === 'fixture-folder-shared', capabilities: { canAddChildren: true } });
+  }
+  if (request.method !== 'POST' || url.pathname !== '/upload/drive/v3/files') return new Response(null, { status: 403 });
+  z.literal('multipart').parse(url.searchParams.get('uploadType'));
+  z.literal('true').parse(url.searchParams.get('ignoreDefaultVisibility'));
+  z.literal('id,parents').parse(url.searchParams.get('fields'));
+  const boundary = z.string().regex(/^[a-f0-9-]{36}$/).parse(
+    request.headers.get('content-type')?.match(/^multipart\/related; boundary=(.+)$/)?.[1]);
+  const [, header, content] = z.tuple([z.literal(''), z.string(), z.string(), z.literal('--\r\n')])
+    .parse((await request.text()).split('--' + boundary));
+  const metadata = z.strictObject({ name: z.string(), description: z.string(), mimeType: z.literal('text/plain'),
+    parents: z.tuple([z.string().regex(/^fixture-folder-[a-z]+$/)]),
+    appProperties: z.strictObject({ operationKey: z.string().regex(/^[a-f0-9]{64}$/) }),
+  }).parse(JSON.parse(header.replace(/^\r\nContent-Type: application\/json; charset=UTF-8\r\n\r\n/, '')));
+  const [, excerpt] = z.tuple([z.string(), z.string()])
+    .parse(content.match(/^\r\nContent-Type: text\/plain; charset=UTF-8\r\n\r\n([\s\S]*)\r\n$/)?.slice());
+  const [folder] = metadata.parents;
+  console.log('TEST_DRIVE_UPLOAD ' + JSON.stringify({ metadata, excerpt }));
+  if (folder === 'fixture-folder-ambiguous') return new Response(null, { status: 503 });
+  return Response.json({ id: 'receipt-' + folder, parents: metadata.parents });
+}
+
 function toolReply(name: string, args: unknown) {
   return Response.json({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [
     { id: `fixture-${name}`, type: 'function', function: { name, arguments: JSON.stringify(args) } },
@@ -43,6 +74,8 @@ function toolReply(name: string, args: unknown) {
 export default {
   async fetch(request: Request) {
     if (request.url === 'https://api.line.me/v2/bot/message/reply') return lineReply(request);
+    const url = new URL(request.url);
+    if (url.origin === 'https://www.googleapis.com') return drive(request, url);
     if (request.url === 'https://redirect.invalid/fixture') console.log('TEST_OPENAI_REDIRECT_FOLLOWED');
     if (request.url !== 'https://api.openai.com/v1/chat/completions' || request.method !== 'POST'
       || request.headers.get('authorization') !== 'Bearer fixture-openai-key') {

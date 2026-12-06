@@ -195,11 +195,27 @@ export class CaseLedger {
     return current;
   }
 
-  protected validateSnapshot(p: Proposal) {
+  private validateSnapshot(p: Proposal) {
     const current = this.validateAccess(p);
     const target = this.sql.one('SELECT 1 FROM cases WHERE caseId=? AND destination=?', p.caseId, p.destination);
     if (!target || current.version !== p.sourceVersion || p.expiresAt <= this.now()) {
       throw new Rejected('提案已過期，或來源、目的地已變更');
+    }
+    return current;
+  }
+
+  approvedArchive(key: OperationKey, eligible?: (proposal: Proposal) => boolean) {
+    const candidates = this.sql.all(`
+      SELECT p.* FROM operation_approvals a JOIN proposals p USING(proposalId) WHERE a.operationKey=?
+    `, key);
+    for (const row of candidates) {
+      const approved = proposal.parse(row);
+      if (eligible && !eligible(approved)) continue;
+      try {
+        return { proposal: approved, source: this.validateSnapshot(approved) };
+      } catch (error) {
+        if (!(error instanceof Rejected)) throw error;
+      }
     }
   }
 
@@ -326,7 +342,7 @@ export class CaseLedger {
     return this.status(key);
   }
 
-  approve(click: z.input<typeof approval>): Operation {
+  approve(click: z.input<typeof approval>, queue?: (key: OperationKey, proposal: ProposalId) => void): Operation {
     const input = approval.parse(click);
     const outcome = this.transaction(() => {
       const event = this.bindEvent(input.eventId, ['approve', input.actorId, input.proposalId, input.revision]);
@@ -349,6 +365,7 @@ export class CaseLedger {
           ON CONFLICT(proposalId) DO NOTHING
         `, p.proposalId, key);
         this.sql.write('UPDATE events SET acceptedKey=? WHERE eventId=?', key, input.eventId);
+        queue?.(key, p.proposalId);
         return this.status(key);
       } catch (error) {
         if (!(error instanceof Rejected)) throw error;

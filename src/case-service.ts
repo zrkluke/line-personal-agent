@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { z } from 'zod';
 import { CaseLedger } from './case-ledger.js';
 import { nodeCaseSql } from './node-case-sql.js';
-import { archiveResult, proposal, Rejected, type Archive, type Operation, type OperationKey } from './domain.js';
+import { archiveResult, type Archive, type Operation, type OperationKey } from './domain.js';
 import { schema } from './schema.js';
 
 function processHasExited(pid: number) {
@@ -21,39 +21,24 @@ export class CaseService extends CaseLedger {
     db.exec(schema);
   }
 
-  private approvedSnapshot(key: OperationKey) {
-    const candidates = this.db.prepare(`
-      SELECT p.* FROM operation_approvals a JOIN proposals p USING(proposalId) WHERE a.operationKey=?
-    `);
-    for (const row of candidates.iterate(key)) {
-      const snapshot = proposal.parse(row);
-      try {
-        this.validateSnapshot(snapshot);
-        return snapshot;
-      } catch (error) {
-        if (!(error instanceof Rejected)) throw error;
-      }
-    }
-  }
-
   async dispatch(key: OperationKey, archive: Archive): Promise<Operation> {
     const claim = this.transaction(() => {
       const existing = this.status(key);
-      if (existing.state === 'dispatching' && processHasExited(existing.ownerPid)) {
+      if (existing.state === 'dispatching' && existing.ownerPid !== null && processHasExited(existing.ownerPid)) {
         this.db.prepare(`UPDATE operations SET state='unknown',detail=? WHERE operationKey=? AND state='dispatching'`)
           .run('派送工作者已退出，等待核對外部結果', key);
         return;
       }
       if (existing.state !== 'prepared') return;
-      const p = this.approvedSnapshot(key);
-      if (!p) {
+      const approved = this.approvedArchive(key);
+      if (!approved) {
         this.db.prepare("UPDATE operations SET state='blocked',detail=? WHERE operationKey=? AND state='prepared'")
           .run('目前沒有有效的歸檔批准', key);
         return;
       }
       const claimed = this.db.prepare("UPDATE operations SET state='dispatching',ownerPid=? WHERE operationKey=? AND state='prepared'")
         .run(process.pid, key);
-      if (claimed.changes === 1) return p;
+      if (claimed.changes === 1) return approved.proposal;
     });
     if (!claim) return this.status(key);
 

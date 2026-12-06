@@ -8,6 +8,7 @@ export interface WorkerEnv extends OpenAiBindings {
   LINE_CHANNEL_SECRET: string;
   LINE_CHANNEL_ACCESS_TOKEN?: string;
   LINE_ACTORS: string;
+  GOOGLE_DRIVE_ACCESS_TOKEN?: string;
   LINE_INBOX: {
     idFromName(name: string): object;
     get(id: object): { fetch(request: Request): Promise<Response> };

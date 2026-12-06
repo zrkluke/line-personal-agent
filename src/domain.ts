@@ -40,7 +40,7 @@ const op = z.object({ operationKey });
 export const operation = z.discriminatedUnion('state', [
   op.extend({ state: z.literal('prepared') }),
   op.extend({ state: z.literal('blocked'), detail: z.string().min(1) }),
-  op.extend({ state: z.literal('dispatching'), ownerPid: z.number().int().positive() }),
+  op.extend({ state: z.literal('dispatching'), ownerPid: z.number().int().positive().nullable() }),
   op.extend({ state: z.literal('succeeded'), receipt: z.string().min(1) }),
   op.extend({ state: z.literal('failed'), detail: z.string().min(1) }),
   op.extend({ state: z.literal('unknown'), detail: z.string().min(1) }),

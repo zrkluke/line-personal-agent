@@ -21,6 +21,7 @@ const prodState = path.join(sandbox, 'prod-state');
 const legacyState = path.join(sandbox, 'legacy-state');
 const deliveryState = path.join(sandbox, 'delivery-state');
 const replyApiState = path.join(sandbox, 'reply-api-state');
+const driveState = path.join(sandbox, 'drive-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 let runtime;
@@ -144,6 +145,14 @@ function lineRequests() {
   return [...runtime.diagnostics.matchAll(/^TEST_LINE_REPLY (.+)$/gm)].map(([, body]) => JSON.parse(body));
 }
 
+function driveUploads() {
+  return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_UPLOAD (.+)$/gm)].map(([, body]) => JSON.parse(body));
+}
+
+function driveFolderReads() {
+  return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_FOLDER (.+)$/gm)].map(([, folder]) => folder);
+}
+
 function modelRequests() {
   return runtime.diagnostics.match(/TEST_OPENAI_REQUEST/g)?.length ?? 0;
 }
@@ -188,8 +197,24 @@ function button(reply, label) {
   return reply.button.data;
 }
 
+async function selectArchive(label) {
+  const requested = await submitAndDrain({ ...event(label + '-request', '歸檔 source-a 到 case-a'),
+    replyToken: 'fixture-reply-' + label + '-request' });
+  const select = button(draft(requested, label + '-request'), '選擇此案件與來源');
+  const choose = { ...postback(label + '-select', select), replyToken: 'fixture-reply-' + label + '-select' };
+  return button(draft(await submitAndDrain(choose), label + '-select'), '批准歸檔');
+}
+
+function drivePostback(id, data, userId) {
+  return { ...postback(id, data, userId), replyToken: 'fixture-reply-' + id };
+}
+
+function setDriveFolder(folder) {
+  return checkStatus(fixture('drive-folder', { method: 'POST', body: JSON.stringify('fixture-folder-' + folder) }), 204);
+}
+
 try {
-  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState), mkdir(replyApiState)]);
+  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState), mkdir(replyApiState), mkdir(driveState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -198,7 +223,7 @@ try {
     build({ ...bundleOptions, entryPoints: ['examples/cloudflare-model-fixture.ts'], outfile: path.join(sandbox, 'model.mjs') }),
   ]);
   const stringBinding = (name, value) => `(name = "${name}", text = ${JSON.stringify(value)})`;
-  const config = (bundle, apiKey, channelAccessToken = '') => `using Workerd = import "/workerd/workerd.capnp";
+  const config = (bundle, apiKey, channelAccessToken = '', driveAccessToken = '') => `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
   services = [
     (name = "worker", worker = (
@@ -211,7 +236,8 @@ const config :Workerd.Config = (
           [synthetic.user]: 'fixture-actor', [synthetic.otherUser]: 'fixture-other-actor',
         }))}, ${stringBinding('OPENAI_MODEL', 'gpt-6-luna')},
         ${stringBinding('OPENAI_API_KEY', apiKey)},
-        ${stringBinding('LINE_CHANNEL_ACCESS_TOKEN', channelAccessToken)}],
+        ${stringBinding('LINE_CHANNEL_ACCESS_TOKEN', channelAccessToken)},
+        ${stringBinding('GOOGLE_DRIVE_ACCESS_TOKEN', driveAccessToken)}],
       durableObjectNamespaces = [(className = "${binding.class_name}", uniqueKey = "line-worker-verify", enableSql = true)],
       durableObjectStorage = (localDisk = "state"), globalOutbound = "model-fixture",
     )),
@@ -228,6 +254,7 @@ const config :Workerd.Config = (
     writeFile(path.join(sandbox, 'test.capnp'), config('bundle.mjs', 'fixture-openai-key')),
     writeFile(path.join(sandbox, 'production.capnp'), config('production.mjs', '')),
     writeFile(path.join(sandbox, 'reply-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access')),
+    writeFile(path.join(sandbox, 'drive-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access', 'fixture-drive-access')),
   ]);
   await start('production.capnp', prodState);
   await checkStatus(fetch(runtime.origin + '/__verify-inbox'), 404);
@@ -236,6 +263,8 @@ const config :Workerd.Config = (
   await checkStatus(fetch(runtime.origin + '/__verify-egress'), 404);
   await checkStatus(fixture('delivery'), 404);
   await checkStatus(fixture('delivery', { method: 'POST' }), 404);
+  await checkStatus(fixture('drive-folder', { method: 'POST' }), 404);
+  await checkStatus(fixture('expire-drive', { method: 'POST' }), 404);
   await checkStatus(fixture('expire-delivery', { method: 'POST' }), 404);
   await checkStatus(fixture('expire-reply-token', { method: 'POST' }), 404);
   await checkStatus(fixture('expired-work', { method: 'POST' }), 404);
@@ -263,7 +292,7 @@ const config :Workerd.Config = (
   await checkStatus(signed(exactly + ' ', { chunked: true }), 413);
   await checkStatus(signed(packet({ ...event('group'), source: { type: 'group', userId: synthetic.user } },
     { ...event('unknown-user'), source: { type: 'user', userId: 'outside-list' } })), 200);
-  assert.deepEqual(await probe(), { rows: [], drafts: [], proposals: 0, operations: [], alarm: null });
+  assert.deepEqual(await probe(), { rows: [], drafts: [], proposals: 0, operations: [], archiveReceipts: [], alarm: null });
   console.log('PASS Web Crypto signature, raw byte limit, whitelist, and private routes');
 
   const original = event('original');
@@ -570,6 +599,96 @@ const config :Workerd.Config = (
   assert.equal(revokedBeforeReply.tokenCount, 0);
   assert.deepEqual(lineRequests(), requestsOnError);
   console.log('PASS revoked source access cancels LINE reply and consumes its token without contacting LINE');
+  await stop();
+
+  await start('test.capnp', driveState);
+  const legacyApprove = await selectArchive('legacy-drive');
+  const legacyApproved = await submitAndDrain(postback('legacy-drive-approved', legacyApprove));
+  const operationKey = draft(legacyApproved, 'legacy-drive-approved').operation.operationKey;
+  assert.deepEqual(legacyApproved.operations, [{ operationKey, state: 'prepared' }]);
+  await stop();
+
+  await start('drive-api.capnp', driveState);
+  const crossed = await submitAndDrain({ ...postback('old-button-in-drive-mode', legacyApprove), replyToken: undefined });
+  assert.deepEqual(draft(crossed, 'old-button-in-drive-mode'), { kind: 'unfinished' });
+  assert.deepEqual(crossed.operations, legacyApproved.operations);
+  assert.deepEqual(driveFolderReads(), []);
+  await drainDeliveries('line-api');
+  const driveApprove = await selectArchive('drive');
+  assert.match(lineRequests().find(request => request.replyToken === 'fixture-reply-drive-select')?.messages[0].text,
+    /將把此版本的來源摘錄存成 Google Drive 文字檔/);
+  await submitAndDrain(drivePostback('drive-wrong-user', driveApprove, synthetic.otherUser));
+  assert.deepEqual(driveFolderReads(), []);
+  assert.deepEqual(driveUploads(), []);
+
+  const driveClick = drivePostback('drive-approve', driveApprove);
+  const driveFinished = await submitAndDrain(driveClick, drivePostback('drive-approve-again', driveApprove));
+  assert.deepEqual(driveFinished.operations, [{ operationKey, state: 'succeeded' }], runtime.diagnostics);
+  assert.deepEqual(driveFinished.archiveReceipts, [{ operationKey, receipt: 'receipt-fixture-folder-a' }]);
+  assert.deepEqual(driveFolderReads(), ['fixture-folder-a']);
+  assert.deepEqual(driveUploads(), [{
+    excerpt: '合成來源摘錄',
+    metadata: { name: '來源摘錄-source-a-v1.txt', description: '案件 case-a，來源 source-a 第 1 版摘錄',
+      mimeType: 'text/plain', parents: ['fixture-folder-a'], appProperties: { operationKey } },
+  }]);
+  assert.equal(lineRequests().find(request => request.replyToken === 'fixture-reply-drive-approve')?.messages[0].text, '歸檔已完成。');
+  await checkStatus(signed(packet({ ...driveClick, deliveryContext: { isRedelivery: true } })), 200);
+  assert.equal(driveUploads().length, 1);
+  console.log('PASS scoped Drive consent creates one approved excerpt, saves its receipt and reports completion in LINE');
+
+  await setDriveFolder('shared');
+  const sharedApprove = await selectArchive('shared');
+  const shared = await submitAndDrain(drivePostback('drive-shared-approve', sharedApprove));
+  const sharedKey = draft(shared, 'drive-shared-approve').operation.operationKey;
+  assert.ok(shared.operations.some(op => op.operationKey === sharedKey && op.state === 'blocked'));
+  assert.equal(driveFolderReads().at(-1), 'fixture-folder-shared');
+  assert.equal(driveUploads().length, 1);
+
+  await setDriveFolder('slow');
+  const revokedApprove = await selectArchive('slow');
+  const revokeArchiveWake = completedAlarms() + 1;
+  const priorReads = driveFolderReads().length;
+  await checkStatus(signed(packet(drivePostback('drive-revoked-approve', revokedApprove))), 200);
+  await waitForAlarms(priorReads + 1, 10_000, () => driveFolderReads().length);
+  await checkStatus(fixture('source-access', { method: 'DELETE' }), 204);
+  await waitForAlarms(revokeArchiveWake);
+  const revokedArchive = await probe();
+  const revokedKey = draft(revokedArchive, 'drive-revoked-approve').operation.operationKey;
+  assert.ok(revokedArchive.operations.some(op => op.operationKey === revokedKey && op.state === 'blocked'));
+  assert.equal(driveUploads().length, 1);
+  await checkStatus(fixture('source-access', { method: 'PUT' }), 204);
+  console.log('PASS Drive blocks a shared destination and rechecks source permission after the folder lookup');
+
+  await setDriveFolder('ambiguous');
+  const ambiguousApprove = await selectArchive('ambiguous');
+  const ambiguousClick = drivePostback('drive-ambiguous-approve', ambiguousApprove);
+  const uncertainArchive = await submitAndDrain(ambiguousClick);
+  const uncertainKey = draft(uncertainArchive, ambiguousClick.webhookEventId).operation.operationKey;
+  assert.ok(uncertainArchive.operations.some(op => op.operationKey === uncertainKey && op.state === 'unknown'));
+  await checkStatus(signed(packet({ ...ambiguousClick, deliveryContext: { isRedelivery: true } })), 200);
+  await submitAndDrain(drivePostback('drive-ambiguous-approve-again', ambiguousApprove));
+  assert.equal(driveUploads().length, 2);
+  console.log('PASS ambiguous Drive responses are recorded once without another upload');
+
+  await setDriveFolder('interrupted');
+  const interruptedApprove = await selectArchive('interrupted');
+  const crashWake = settledAlarms() + 1;
+  await checkStatus(signed(packet(drivePostback('drive-interrupted-approve', interruptedApprove))), 200);
+  await waitForAlarms(crashWake, 15_000, settledAlarms);
+  const interrupted = await probe();
+  const interruptedKey = draft(interrupted, 'drive-interrupted-approve').operation.operationKey;
+  assert.ok(interrupted.operations.some(op => op.operationKey === interruptedKey && op.state === 'dispatching'));
+  assert.equal(driveUploads().length, 3);
+  assert.ok(Number.isSafeInteger(interrupted.alarm));
+  await checkStatus(fixture('expire-drive', { method: 'POST' }), 204);
+  await stop();
+  await start('test.capnp', driveState);
+  await waitForAlarms(1);
+  const recoveredArchive = await probe();
+  assert.ok(recoveredArchive.operations.some(op => op.operationKey === interruptedKey && op.state === 'unknown'));
+  assert.deepEqual(recoveredArchive.archiveReceipts, driveFinished.archiveReceipts);
+  assert.deepEqual(driveUploads(), []);
+  console.log('PASS restarting without a Drive secret recovers an interrupted upload without writing again');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

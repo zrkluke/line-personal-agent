@@ -16,7 +16,7 @@ npm run test:cloudflare
 npm run test:cloudflare -- C:/path/to/workerd.exe
 ```
 
-測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 只把預期的 OpenAI 與 LINE Reply API 請求交給本機替身，其餘出站請求一律拒絕。測試結束會清除臨時目錄。
+測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 只把預期的 OpenAI、LINE Reply API 和 Google Drive API 請求交給本機替身，其餘出站請求一律拒絕。測試結束會清除臨時目錄。
 
 ## OpenAI 模型設定
 
@@ -53,6 +53,16 @@ Worker 使用 `LINE_CHANNEL_ACCESS_TOKEN` secret 啟用 LINE Reply API。啟用�
 派送前讀回原始已驗簽事件，重新核對收件者、案件權限、來源版本、提案期限與按鈕。重驗、記錄 `sending` 和排定進一步喚醒同交易提交，之後才呼叫傳送端。受理時保存回執，撤權時取消，確認未送出時記錄失敗。無法確認結果，或受理後尚未保存回執就中斷時，保留待核對狀態，不自動重送。
 
 同一個 alarm 管理案件待辦、可派送草稿與傳送中紀錄的到期檢查。未配置傳送端時保留待送草稿，等下一個有效事件或本機啟動訊號喚醒。已在傳送中的紀錄即使傳送端無法使用，也會按租約到期時間恢復。
+
+## Google Drive 歸檔本機驗證
+
+選案後的批准卡會標明來源版次與目的地，以及將保存該版摘錄為 UTF-8 文字檔。只有按下這張卡的「批准歸檔」才會入列。Workers 送出前重驗 LINE 身分綁定、案件與來源權限、來源版本、批准期限和案件指定的資料夾。舊版的模擬批准無法觸發 Drive 寫入。
+
+Workers 從 `GOOGLE_DRIVE_ACCESS_TOKEN` secret 讀取短效測試憑證。寫入前會檢查目的地是憑證持有者擁有、未分享且可寫入的 My Drive 資料夾。Drive 新檔會繼承父資料夾的權限，因此雲端測試應使用專用私人資料夾。資料夾檢查與建立檔案是兩次 API 呼叫，執行期間需維持該資料夾的私人設定。 [檔案資源](https://developers.google.com/workspace/drive/api/reference/rest/v3/files) · [Drive 分享](https://developers.google.com/workspace/drive/api/guides/manage-sharing)
+
+Worker 用 `files.create` 上傳該版摘錄，成功後保存 Drive 檔案 ID。明確拒絕會暫停歸檔，須重新確認並批准。若可能已寫入但沒有回執，或上傳期間中斷，操作保留待核對且不重送。核對時可用同一 OAuth 應用程式，在指定資料夾內搜尋檔案的 `appProperties.operationKey`。 [建立檔案](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/create) · [搜尋檔案屬性](https://developers.google.com/workspace/drive/api/guides/search-files#query_string_examples)
+
+本機測試以合成案件與 Google Drive API 替身驗證單次寫入、撤權、共享資料夾、重送及中斷後恢復。真實 Drive 寫入和 OAuth 權杖更新待驗證。
 
 ## 2026-12-06 雲端部署與 LINE 實測
 
