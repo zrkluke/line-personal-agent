@@ -7,7 +7,9 @@ import {
   type Source, type SourceId,
 } from './domain.js';
 import type { CaseSql } from './case-sql.js';
-import { attachmentMetadata } from './line-attachments.js';
+import { attachmentMetadata, lineFileSource } from './line-attachments.js';
+import type { LineFileEvent } from './line-events.js';
+import { latestLineRejection } from './line-rejections.js';
 
 const lifetime = 15 * 60 * 1000;
 const requestBinding = z.tuple([z.literal('request'), actorId, z.string()]);
@@ -326,11 +328,61 @@ export class CaseLedger {
         this.sql.write('UPDATE sources SET caseId=?,version=? WHERE sourceId=?', caseId, current.version, sourceId);
         return { kind: 'pending', proposal: this.insertProposal(input, current, '操作者已為原始 LINE 附件重新選案。') } as const;
       }
-      if (this.sql.one('SELECT 1 FROM sources WHERE sourceId=?', sourceId)) throw new Rejected('附件已選案');
-      const current = source.parse({ sourceId, caseId, version: 1, excerpt: `LINE 附件 ${attachment.fileName}` });
-      this.sql.write('INSERT INTO sources VALUES (?,?,?,?,1)', current.sourceId, current.caseId, current.version, current.excerpt);
-      this.sql.write('INSERT INTO source_access VALUES (?,?)', input.actorId, current.sourceId);
-      return { kind: 'pending', proposal: this.insertProposal(input, current, '操作者已為原始 LINE 附件選案。') } as const;
+      return this.proposeNewAttachment(input, attachment, caseId, '操作者已為原始 LINE 附件選案。');
+    });
+  }
+
+  private proposeNewAttachment(input: Pick<Request, 'eventId' | 'actorId'>,
+    attachment: { sourceId: SourceId; fileName: string }, caseId: CaseId, reason: string) {
+    if (this.sql.one('SELECT 1 FROM sources WHERE sourceId=?', attachment.sourceId)) throw new Rejected('附件已選案');
+    const current = source.parse({
+      sourceId: attachment.sourceId, caseId, version: 1, excerpt: `LINE 附件 ${attachment.fileName}`,
+    });
+    this.sql.write('INSERT INTO sources VALUES (?,?,?,?,1)', current.sourceId, current.caseId, current.version, current.excerpt);
+    this.sql.write('INSERT INTO source_access VALUES (?,?)', input.actorId, current.sourceId);
+    return { kind: 'pending', proposal: this.insertProposal(input, current, reason) } as const;
+  }
+
+  replaceAttachment(event: LineFileEvent) {
+    return this.transaction(() => {
+      const { actorId, userId, destination, providerId, timestamp } = event;
+      const id = lineFileSource(event);
+      const input = { actorId, eventId: eventId.parse('line-replacement:' + id) };
+      const binding = ['replace-attachment', actorId, userId, destination, providerId, id];
+      const attachment = attachmentMetadata(this.sql, id);
+      if (!attachment?.available || attachment.expiresAt <= this.now() || attachment.actorId !== actorId
+        || attachment.userId !== userId || attachment.destination !== destination || attachment.providerId !== providerId) {
+        throw new Rejected('附件無法使用');
+      }
+      if (this.sql.one('SELECT 1 FROM line_attachment_replacements WHERE replacementSourceId=?', id)) {
+        this.bindEvent(input.eventId, binding);
+        const previous = this.proposalResult(input);
+        if (!previous) throw new Rejected('補傳提案無法使用');
+        return previous;
+      }
+
+      const latest = latestLineRejection(this.sql, event);
+      if (!latest) return;
+      const pending = this.sql.one(`
+        SELECT n.eventId,c.caseId FROM proposal_rejections r JOIN proposal_rejection_reasons n USING(proposalId)
+        JOIN line_attachment_replacements x ON x.reasonEventId=n.eventId JOIN proposals p USING(proposalId)
+        JOIN line_attachments old ON old.sourceId=p.sourceId
+        JOIN sources s ON s.sourceId=p.sourceId AND s.caseId=p.caseId AND s.version=p.sourceVersion AND s.active=1
+        JOIN source_access a ON a.sourceId=s.sourceId AND a.actorId=p.actorId
+        JOIN cases c ON c.caseId=p.caseId AND c.destination=p.destination
+        JOIN case_access access ON access.caseId=c.caseId AND access.actorId=p.actorId
+        WHERE r.proposalId=? AND r.expiresAt>? AND r.expiresAt>? AND x.readyAt<=? AND x.replacementSourceId IS NULL
+          AND n.decision='replace' AND old.userId=? AND old.actorId=p.actorId AND old.destination=? AND old.providerId=?
+          AND NOT EXISTS (SELECT 1 FROM sources WHERE sourceId=?)
+      `, latest, this.now(), timestamp, timestamp, userId, destination, providerId, id);
+      if (!pending) return;
+
+      const target = z.object({ eventId, caseId }).parse(pending);
+      this.bindEvent(input.eventId, binding);
+      const result = this.proposeNewAttachment(input, attachment, target.caseId, '操作者已為原案件補傳 LINE 附件。');
+      this.sql.write('UPDATE line_attachment_replacements SET replacementSourceId=? WHERE reasonEventId=?',
+        id, target.eventId);
+      return result;
     });
   }
 

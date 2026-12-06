@@ -66,8 +66,10 @@ function lineFileContent(request: Request, url: URL) {
   }
   const id = z.string().regex(/^\/v2\/bot\/message\/message-([a-z-]+)\/content$/).parse(url.pathname).split('/')[4];
   console.log('TEST_LINE_FILE ' + id);
+  if (id === 'message-replacement-new') return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00, 0xfe, 0x81, 0x0d, 0x0a]));
   return ['message-archive-file', 'message-withdrawn-file', 'message-rejected-file',
-    'message-paged-file'].includes(id ?? '')
+    'message-paged-file', 'message-replacement-original', 'message-replacement-foreign',
+    'message-replacement-extra', 'message-replacement-delayed'].includes(id ?? '')
     ? new Response(sampleLineFile) : new Response(null, { status: 404 });
 }
 
@@ -171,6 +173,7 @@ export default {
       const { reasons } = z.strictObject({ reasons: z.array(z.string()).min(1).max(3) }).parse(JSON.parse(text));
       if (reasons.length === 1 && reasons[0] === '不對') return reply('guideRejection', { decision: 'clarify' });
       if (reasons[0] === '不對' && reasons[1] === '選錯案件了') return reply('guideRejection', { decision: 'reselect' });
+      if (reasons[0] === '附件缺頁，我會補傳完整版') return reply('guideRejection', { decision: 'replace' });
       throw new Error('Unexpected synthetic rejection reasons');
     }
     if (text === '模擬模型供應商限流') {

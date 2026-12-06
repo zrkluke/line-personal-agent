@@ -310,6 +310,78 @@ test('同一原附件可改案再選回，重選卡只對應它所拒絕的版�
   assert.throws(() => service.approve({ ...click(selectedAgain.proposal), eventId: 'approve-expired' }), /提案已過期/);
 });
 
+test('補傳同一份附件只產生一張原案件提案，失效或無權的補傳不會自動選案', t => {
+  const { db, service, clock, connect } = setup(t);
+  const sql = nodeCaseSql(db);
+  const rejections = new LineRejections(sql, service, () => clock.now);
+  const scope = { destination: 'fixture-bot', providerId: 'fixture-provider', userId: 'user-a', actorId: 'lawyer-a' };
+  const target = caseId.parse('case-b');
+  function file(id: string, options: Partial<typeof scope> = {}, timestamp = clock.now) {
+    const event = lineFileEvent.parse({ ...scope, ...options, webhookEventId: id, timestamp,
+      file: { messageId: id, name: id + '.pdf', size: 1 } });
+    const sourceId = storeLineAttachment(sql, event, new Uint8Array([42]), clock.now);
+    assert.ok(sourceId);
+    return { event, sourceId };
+  }
+  function requestReplacement(id: string) {
+    const original = file(id);
+    const initial = service.selectAttachment({ eventId: eventId.parse('pick-' + id),
+      actorId: original.event.actorId, userId: original.event.userId, sourceId: original.sourceId, caseId: target });
+    assert.equal(initial.kind, 'pending');
+    assert.equal(rejections.start(original.event, initial.proposal), 'rejected');
+    const reason = eventId.parse('reason-' + id);
+    const sent = { ...original.event, timestamp: ++clock.now };
+    assert.equal(rejections.recordReason(sent, reason, '附件缺頁，我會補傳完整版')?.kind, 'recorded');
+    rejections.saveDecision(sent, reason, 'replace');
+    return { original, proposal: initial.proposal };
+  }
+  const { original, proposal } = requestReplacement('original');
+  const tooEarly = file('old-event', {}, clock.now - 1);
+  assert.equal(service.replaceAttachment(tooEarly.event), undefined);
+  const otherUser = file('other-user', { userId: 'another-user' });
+  const otherChannel = file('other-channel', { destination: 'another-bot' });
+  const otherProvider = file('other-provider', { providerId: 'another-provider' });
+  for (const foreign of [otherUser, otherChannel, otherProvider]) {
+    assert.equal(service.replaceAttachment(foreign.event), undefined);
+  }
+  const corrected = file('corrected');
+  db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-b'");
+  assert.equal(service.replaceAttachment(corrected.event), undefined);
+  db.exec("INSERT INTO case_access VALUES ('lawyer-a','case-b')");
+  const destination = proposal.destination;
+  db.prepare("UPDATE cases SET destination='changed-folder' WHERE caseId='case-b'").run();
+  assert.equal(service.replaceAttachment(corrected.event), undefined);
+  db.prepare("UPDATE cases SET destination=? WHERE caseId='case-b'").run(destination);
+  db.prepare('UPDATE line_attachments SET payload=NULL WHERE sourceId=?').run(original.sourceId);
+
+  const saved = service.replaceAttachment(corrected.event);
+  assert.equal(saved?.kind, 'pending');
+  assert.equal(saved.proposal.caseId, proposal.caseId);
+  assert.equal(saved.proposal.sourceId, corrected.sourceId);
+  assert.notEqual(saved.proposal.proposalId, proposal.proposalId);
+  const secondConnection = connect();
+  assert.deepEqual(secondConnection.service.replaceAttachment(lineFileEvent.parse({
+    ...corrected.event, webhookEventId: 'different-webhook-for-same-file',
+  })), saved);
+  assert.equal(service.replaceAttachment(file('second-file').event), undefined);
+  assert.throws(() => service.approve({ ...click(proposal), eventId: 'old-approval' }), /提案已拒絕/);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM operations').get()?.count, 0);
+
+  requestReplacement('superseded');
+  const later = requestReplacement('newest');
+  const newest = service.replaceAttachment(file('newest-corrected').event);
+  assert.equal(newest?.kind, 'pending');
+  assert.equal(newest.proposal.caseId, later.proposal.caseId);
+  assert.equal(service.replaceAttachment(file('no-fallback-to-older').event), undefined);
+
+  requestReplacement('will-expire');
+  const sentBeforeExpiry = file('sent-before-expiry');
+  clock.now += 15 * 60_000;
+  assert.equal(service.replaceAttachment(file('after-expiry').event), undefined);
+  const restaged = file('delayed-file', {}, sentBeforeExpiry.event.timestamp);
+  assert.equal(service.replaceAttachment(restaged.event), undefined);
+});
+
 test('派送被擋後，只有新的有效批准事件可重新排入', async t => {
   const { db, service } = setup(t);
   const a = await propose(service);

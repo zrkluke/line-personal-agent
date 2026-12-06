@@ -185,6 +185,14 @@ export class LineCaseWorkflow {
     return { kind: 'attachment', ...target, choices, next };
   }
 
+  processAttachment(event: LineFileEvent, id: SourceId): ReplyDraft {
+    this.requireEvent(event);
+    const replacement = this.queueDriveArchive && this.cases.replaceAttachment(event);
+    if (!replacement) return this.attachmentChoices(event, { sourceId: id });
+    if (replacement.kind !== 'pending') return replacement;
+    return { ...replacement, ...this.proposalButtons(event, replacement.proposal) };
+  }
+
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
     const event = this.requireEvent(this.inbox.text(key));
     if (this.isRejectionReason(event)) return this.processRejectionReason(event, model);
@@ -327,18 +335,24 @@ export class LineCaseWorkflow {
   }
 
   private rejectionGuidance(event: LineTextEvent) {
-    const { proposal, decision } = this.rejections.decisionForReply(event, requestId(event));
+    const key = requestId(event);
+    const { proposal, decision } = this.rejections.decisionForReply(event, key);
     const file = attachmentMetadata(this.sql, proposal.sourceId);
     const guidance = {
       clarify: '需要改選案件、補傳資料，還是結束這次歸檔？請直接補充。',
       reselect: file
         ? attachmentResend
         : '請提供正確的案件編號、來源及版本。新提案會請您另行批准。',
-      replace: file
-        ? '請傳送完整或更新後的附件，再選案並批准新的提案。'
-        : '請提供完整或更新後的來源 ID 及版本，再確認新提案。',
+      replace: '請提供完整或更新後的來源 ID 及版本，再確認新提案。',
       close: '這次歸檔已結束。',
     };
+    if (decision === 'replace' && file) {
+      if (!this.queueDriveArchive) return '已記錄拒絕原因。Google Drive 歸檔尚未啟用。';
+      if (!this.rejections.waitingForAttachment(event, key, proposal.proposalId)) {
+        return '已記錄拒絕原因。這張提案已無待補傳的附件。';
+      }
+      return `已記錄拒絕原因。請傳送更新後的附件。期限內收到的下一個有效附件會沿用案件 ${proposal.caseId}，新提案仍須另行批准。`;
+    }
     return '已記錄拒絕原因。' + guidance[decision];
   }
 

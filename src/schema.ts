@@ -49,6 +49,11 @@ export const schema = `
       CHECK(decision IN ('clarify','reselect','replace','close'))
   ) STRICT;
   CREATE INDEX IF NOT EXISTS reasons_for_proposal ON proposal_rejection_reasons(proposalId);
+  CREATE TABLE IF NOT EXISTS line_attachment_replacements (
+    reasonEventId TEXT PRIMARY KEY REFERENCES proposal_rejection_reasons(eventId),
+    readyAt INTEGER NOT NULL,
+    replacementSourceId TEXT UNIQUE REFERENCES line_attachments(sourceId)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS clarifications (
     requestEventId TEXT PRIMARY KEY REFERENCES events, cause TEXT NOT NULL, expiresAt INTEGER NOT NULL,
     selectionEventId TEXT UNIQUE REFERENCES events

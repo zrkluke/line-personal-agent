@@ -15,6 +15,15 @@ function scope(event: LineInboxEvent) {
   return [event.destination, event.providerId, event.userId, event.actorId] as const;
 }
 
+export function latestLineRejection(sql: CaseSql, event: LineInboxEvent) {
+  const row = sql.one(`
+    SELECT r.proposalId FROM proposal_rejections r JOIN proposals p USING(proposalId)
+    WHERE r.destination=? AND r.providerId=? AND r.userId=? AND p.actorId=?
+    ORDER BY r.rowid DESC LIMIT 1
+  `, ...scope(event));
+  return row && proposalId.parse(row.proposalId);
+}
+
 export class LineRejections {
   constructor(private readonly sql: CaseSql, private readonly cases: CaseLedger,
     private readonly now: () => number, private readonly assertCurrent?: () => void) {}
@@ -115,7 +124,22 @@ export class LineRejections {
     this.transaction(() => {
       if (!this.reasonForEvent(event, key)) throw new Rejected('拒絕原因無法使用');
       this.sql.write('UPDATE proposal_rejection_reasons SET decision=? WHERE eventId=? AND decision IS NULL', decision, key);
+      if (decision === 'replace') {
+        this.sql.write(`
+          INSERT INTO line_attachment_replacements(reasonEventId,readyAt)
+          SELECT n.eventId,? FROM proposal_rejection_reasons n JOIN proposals p USING(proposalId)
+          JOIN line_attachments l USING(sourceId)
+          WHERE n.eventId=? AND n.decision='replace'
+          ON CONFLICT(reasonEventId) DO NOTHING
+        `, Math.max(event.timestamp, this.now()), key);
+      }
     });
+  }
+
+  waitingForAttachment(event: LineInboxEvent, key: EventId, target: ProposalId) {
+    return latestLineRejection(this.sql, event) === target && this.sql.one(`
+      SELECT 1 FROM line_attachment_replacements WHERE reasonEventId=? AND replacementSourceId IS NULL
+    `, key) !== undefined;
   }
 
   decisionForReply(event: LineInboxEvent, key: EventId) {

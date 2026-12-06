@@ -25,6 +25,7 @@ const driveState = path.join(sandbox, 'drive-state');
 const revokedDriveState = path.join(sandbox, 'revoked-drive-state');
 const attachmentState = path.join(sandbox, 'attachment-state');
 const rejectionState = path.join(sandbox, 'rejection-state');
+const replacementState = path.join(sandbox, 'replacement-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 const bytes = [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a];
@@ -262,7 +263,7 @@ function setDriveFolder(folder) {
 
 try {
   await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState),
-    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState), mkdir(rejectionState)]);
+    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState), mkdir(rejectionState), mkdir(replacementState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -975,6 +976,75 @@ const config :Workerd.Config = (
   assert.deepEqual(unavailable.operations, pagedSelection.operations);
   assert.deepEqual(driveBinaryUploads(), []);
   console.log('PASS withdrawing the original attachment invalidates its reselection card and prompts a resend');
+  await stop();
+
+  await start('drive-api.capnp', replacementState);
+  await drainDeliveries('line-api');
+  await checkStatus(fixture('attachment-cases', { method: 'POST' }), 204);
+  await attachmentAction(fileEvent('replacement-original'));
+  const replacementCase = pickCards('replacement-original')[1];
+  const initialReplacement = await attachmentAction(drivePostback('replacement-select', replacementCase.action.data));
+  const initialProposal = draft(initialReplacement, 'replacement-select').proposal;
+  const [initialApprove, initialReject] = actionsIn('replacement-select');
+  const replacementReason = { ...event('replacement-reason', '附件缺頁，我會補傳完整版'),
+    timestamp: Date.now(), replyToken: 'fixture-reply-replacement-reason' };
+  await attachmentAction(drivePostback('replacement-reject', initialReject.data), replacementReason);
+  assert.match(lineMessage('replacement-reason')?.text, /下一個有效附件會沿用案件 case-b.*另行批准/);
+  await stop();
+
+  await start('drive-api.capnp', replacementState);
+  const rejectedReplacement = await attachmentAction(drivePostback('replacement-stale-approve', initialApprove.data),
+    { ...fileEvent('replacement-delayed'), timestamp: replacementReason.timestamp - 1 },
+    { ...fileEvent('replacement-foreign'), timestamp: Date.now(), source: { type: 'user', userId: synthetic.otherUser } },
+    { ...fileEvent('replacement-missing'), timestamp: Date.now() });
+  assert.equal(draft(rejectedReplacement, 'replacement-stale-approve').kind, 'unfinished');
+  assert.equal(draft(rejectedReplacement, 'replacement-delayed').kind, 'attachment');
+  assert.deepEqual(pickCards('replacement-foreign').map(card => card.title), ['其他帳號專用案']);
+  assert.equal(draft(rejectedReplacement, 'replacement-missing').kind, 'attachment-unavailable');
+  assert.deepEqual(driveBinaryUploads(), []);
+
+  const newFile = fileEvent('replacement-new');
+  newFile.timestamp = Date.now();
+  newFile.message.fileName = '補傳完整版.pdf';
+  const extraFile = { ...fileEvent('replacement-extra'), timestamp: newFile.timestamp + 1 };
+  const both = await attachmentAction(newFile, extraFile);
+  const updated = draft(both, 'replacement-new').proposal;
+  assert.equal(updated.caseId, initialProposal.caseId);
+  assert.notEqual(updated.proposalId, initialProposal.proposalId);
+  assert.notEqual(updated.sourceId, initialProposal.sourceId);
+  assert.equal(draft(both, 'replacement-extra').kind, 'attachment');
+  assert.match(lineMessage('replacement-new')?.text, /待批准歸檔[\s\S]*補傳完整版\.pdf[\s\S]*案件 case-b/);
+  assert.equal(lineMessagesFor('replacement-new').length, 1);
+  assert.deepEqual(both.operations, []);
+  assert.deepEqual(driveBinaryUploads(), []);
+  const [approveUpdate] = actionsIn('replacement-new');
+  const receiveAgain = await attachmentAction({ ...newFile,
+    webhookEventId: 'replacement-new-replay', replyToken: 'fixture-reply-replacement-new-replay' });
+  assert.deepEqual(draft(receiveAgain, 'replacement-new-replay').proposal, updated);
+  assert.equal(actionsIn('replacement-new-replay')[0].data, approveUpdate.data);
+  assert.equal(lineFileReads().filter(id => id === 'message-replacement-new').length, 1);
+
+  const acceptedUpdate = await attachmentAction(drivePostback('replacement-new-approve', approveUpdate.data),
+    drivePostback('replacement-new-approve-again', approveUpdate.data));
+  assert.equal(acceptedUpdate.operations.length, 1);
+  assert.equal(acceptedUpdate.operations[0].state, 'succeeded');
+  assert.deepEqual(driveBinaryUploads().map(upload => [upload.metadata.name, upload.metadata.parents, upload.bytes]), [
+    ['補傳完整版.pdf', ['fixture-folder-b'], [0x25, 0x50, 0x44, 0x46, 0x00, 0xfe, 0x81, 0x0d, 0x0a]],
+  ]);
+  assert.equal(lineMessage('replacement-new-approve')?.text, '歸檔已完成。');
+  console.log('PASS a replacement uses the original case and uploads only the updated attachment after separate approval');
+
+  const extraCase = pickCards('replacement-extra')[0].action.data;
+  await attachmentAction(drivePostback('replacement-disabled-select', extraCase));
+  const [, rejectWithoutDrive] = actionsIn('replacement-disabled-select');
+  await stop();
+  await start('reply-api.capnp', replacementState);
+  await attachmentAction(drivePostback('replacement-disabled-reject', rejectWithoutDrive.data),
+    { ...event('replacement-disabled-reason', '附件缺頁，我會補傳完整版'),
+      timestamp: Date.now(), replyToken: 'fixture-reply-replacement-disabled-reason' });
+  assert.match(lineMessage('replacement-disabled-reason')?.text, /Google Drive 歸檔尚未啟用/);
+  assert.deepEqual(driveBinaryUploads(), []);
+  console.log('PASS a replacement prompt reports when Drive archiving is disabled');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);
