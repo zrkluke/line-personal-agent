@@ -4,7 +4,7 @@
 
 本輪採官方文件、官方儲存庫與原始碼交叉閱讀，沒有安裝套件、建立金鑰、呼叫模型、部署服務或讀取私人資料。下列連結均已實際開啟。GitHub 來源適用於查證日的 `main`，不代表套件管理器的穩定版已有全部功能。正式驗證須同時固定 SDK、底層執行環境及文件版本，不以本文推測精確最新版本。
 
-證據分成「官方確認」、「設計推論」與「待實測」。官方確認僅表示文件或程式碼有此能力，不表示已通過本專案驗收。需求依 [需求與驗收基準](../requirements-and-acceptance.md)，外部服務前提依 [LINE 研究](../line-api-research.md) 與 [Google 研究](../google-integration-research.md)。
+證據分成「官方確認」、「設計推論」與「待實測」。官方確認僅表示文件或程式碼有此能力，不表示已通過本專案驗收。需求依 [需求與驗收基準](../../design/requirements-and-acceptance.md)，外部服務前提依 [LINE 研究](../line-api-research.md) 與 [Google 研究](../google-integration-research.md)。
 
 ## 比較重點
 

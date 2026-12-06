@@ -2,7 +2,7 @@
 
 查證日期為 2026-11-03。專案基準為 `bd6b7b8cb577a0c80fe5d8ddc56d3877e5a70a82`。本輪比較 Microsoft Agent Framework、LangGraph、LangChain deepagents 與 Vercel AI SDK，目的是選出適合雲端 LINE 法務助理的執行方式。沒有安裝候選套件、建立金鑰、連接私人資料或執行 API 測試。
 
-需求與驗收依 [共同需求](../requirements-and-acceptance.md)、[LINE 限制](../line-api-research.md) 與 [Google 授權前提](../google-integration-research.md)。本文是選型說明，結論包含取捨，不代表任何候選已通過正式驗收。
+需求與驗收依 [共同需求](../../design/requirements-and-acceptance.md)、[LINE 限制](../line-api-research.md) 與 [Google 授權前提](../google-integration-research.md)。本文是選型說明，結論包含取捨，不代表任何候選已通過正式驗收。
 
 ## 證據怎麼看
 

@@ -1,16 +1,16 @@
 # 單一 Agent 原型的技術與平台評估
 
-查證日期：2026-12-01。範圍：實作語言、Agent SDK、託管、持久資料、背景工作、模型及資料政策。以下保留選型研究。後續已鎖定套件並完成 [離線原型驗證](offline-prototype.md)，2026-12-02 已確認 Workers Free 帳號並進行有限真實 API 合成測試，完整 Agent 驗收未通過，見 [實測紀錄](workers-ai-verification.md)。本專案尚未部署或完成外部整合。
+查證日期：2026-12-01。範圍：實作語言、Agent SDK、託管、持久資料、背景工作、模型及資料政策。以下保留選型研究。後續已鎖定套件並完成 [離線原型驗證](../guides/offline-prototype.md)，2026-12-02 已確認 Workers Free 帳號並進行有限真實 API 合成測試，完整 Agent 驗收未通過，見 [實測紀錄](../verification/workers-ai-verification.md)。本專案尚未部署或完成外部整合。
 
 ## 目前決策
 
-2026-12-02 使用者確認可提供 OpenAI 或 OpenRouter API。模型選擇與託管分開，部署維持零新增費用目標，模型供應商與測試預算另外設定。目前優先驗證 Workers Free 加 SQLite Durable Object，沿用 TypeScript 與 AI SDK；D1 是儲存備案。Workers AI 模型品質不再是平台採用前提。完整責任分工、限制與實作順序見 [外部模型與部署設計](deployment-architecture.md)。
+2026-12-02 使用者確認可提供 OpenAI 或 OpenRouter API。模型選擇與託管分開，部署維持零新增費用目標，模型供應商與測試預算另外設定。目前優先驗證 Workers Free 加 SQLite Durable Object，沿用 TypeScript 與 AI SDK；D1 是儲存備案。Workers AI 模型品質不再是平台採用前提。完整責任分工、限制與實作順序見 [外部模型與部署設計](../design/deployment-architecture.md)。
 
 ## 先前結論與採用條件
 
 以下保留外部模型 API 尚未納入前的比較，舊有「模型與平台都必須免費」及 D1 優先順序由上方目前決策取代。
 
-本案已確認 [單一 Agent loop 加 tools](agent-design.md)。開發及測試要求零新增費用，正式部署只採雲端或託管。符合免費額度不等於已符合零扣款要求，必須核對實際帳號方案及每項依賴的超額行為。
+本案已確認 [單一 Agent loop 加 tools](../design/agent-design.md)。開發及測試要求零新增費用，正式部署只採雲端或託管。符合免費額度不等於已符合零扣款要求，必須核對實際帳號方案及每項依賴的超額行為。
 
 **建議先驗證 TypeScript、AI SDK Core、Cloudflare Workers Free、D1 Free 與 Workers AI Free。** Agent 與案件後端仍在同一應用內分工。這是有條件的首選，不是已採用或已證明能承載完整法務助理。
 
@@ -98,9 +98,9 @@ LINE 方案另核對。Reply 與主動 Push 的計量不同，群組通知按接
 3. **另驗模型語意與工具循環。** 固定模型、設定與合成案例，比較明確案件、同名多案、矛盾來源及來源內含指令。驗工具引數、輸出與停止行為。工具加最終 schema 不相容時，先用受驗證的工具提案，不承諾原生 schema 保證。
 4. **故障與實際整合驗收。** 在事件提交後、批准保存後及 Drive 成功未記錄時中斷，確認重送、重啟和 Unknown 不造成重複操作。再接私人 LINE、Google 個人帳號及小型測試附件；Workspace 保留後續實測。
 
-上述第 1 項離線程式契約已通過型別檢查、39 項測試及示範，範圍與限制見 [離線原型指南](offline-prototype.md)。2026-12-02 已核對 Workers Free 帳號並進行有限真實模型合成測試，結果未通過完整驗收，見 [實測紀錄](workers-ai-verification.md)。效能測試、雲端部署與外部整合仍未完成。正式營運若要求不中斷、更多附件或更強模型，重新評估預算及平台，不能由此免費原型推論正式成本為零。
+上述第 1 項離線程式契約已通過型別檢查、39 項測試及示範，範圍與限制見 [離線原型指南](../guides/offline-prototype.md)。2026-12-02 已核對 Workers Free 帳號並進行有限真實模型合成測試，結果未通過完整驗收，見 [實測紀錄](../verification/workers-ai-verification.md)。效能測試、雲端部署與外部整合仍未完成。正式營運若要求不中斷、更多附件或更強模型，重新評估預算及平台，不能由此免費原型推論正式成本為零。
 
-2026-12-02 後續：修正案件 ID 查詢後，同一組四個真實模型合成案例通過既定驗收，離線測試共 57 項。這仍是有限功能與安全測試，不是正式模型品質或免費宿主部署驗收，見 [查詢流程修正紀錄](query-flow-verification.md)。
+2026-12-02 後續：修正案件 ID 查詢後，同一組四個真實模型合成案例通過既定驗收，離線測試共 57 項。這仍是有限功能與安全測試，不是正式模型品質或免費宿主部署驗收，見 [查詢流程修正紀錄](../verification/query-flow-verification.md)。
 
 ## 官方來源
 

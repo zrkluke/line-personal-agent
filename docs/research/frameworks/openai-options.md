@@ -2,7 +2,7 @@
 
 查證日期：2026-11-03。研究對象為官方現行文件及原始碼 `main` 分支，未安裝或固定驗證版本，沒有執行模型或 API 測試。
 
-共同情境見 [需求與驗收基準](../requirements-and-acceptance.md)。本輪只比較文件能力，採用理由與順位為研究判斷。
+共同情境見 [需求與驗收基準](../../design/requirements-and-acceptance.md)。本輪只比較文件能力，採用理由與順位為研究判斷。
 
 ## Codex SDK
 

@@ -2,10 +2,11 @@
 
 ## 改之前看哪份文件
 
-- 案件、模型工具、補問與批准：[Agent 設計](docs/agent-design.md)。
-- LINE 收件與重送：[本機收件原型](docs/line-webhook-prototype.md)。
-- Workers、Durable Object、背景工作與派送：[Workers 本機驗證](docs/cloudflare-test-worker.md)。
-- 改部署或執行環境：[部署架構](docs/deployment-architecture.md)；正式完成條件：[需求與驗收](docs/requirements-and-acceptance.md)。
+- 全部文件與分類：[文件導覽](docs/README.md)。
+- 案件、模型工具、補問與批准：[Agent 設計](docs/design/agent-design.md)。
+- LINE 收件與重送：[本機收件原型](docs/guides/line-webhook-prototype.md)。
+- Workers、Durable Object、背景工作與派送：[Workers 本機驗證](docs/guides/cloudflare-test-worker.md)。
+- 改部署或執行環境：[部署架構](docs/design/deployment-architecture.md)；正式完成條件：[需求與驗收](docs/design/requirements-and-acceptance.md)。
 - 以目前程式、測試及已確認的設計為準。README 裡的 LangGraph、PostgreSQL、Render／Cloud Run 是歷史研究，不是目前的實作。
 
 ## 不可破壞的行為

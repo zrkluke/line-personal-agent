@@ -40,11 +40,11 @@ npm run demo:line-webhook
 
 型別檢查採用專案的 `skipLibCheck: true`。關閉後，獨立複查發現鎖定的 SDK 套件宣告檔有 25 個診斷；因此目前通過代表專案程式的型別檢查，不包含所有相依套件宣告檔的相容性驗收。
 
-下一階段使用同一批合成案例驗證免費宿主與真實模型，通過後才連接私人 LINE 及 Google 測試帳號。實作邊界見 [Agent 設計](agent-design.md)，平台限制見 [技術評估](technology-platform-evaluation.md)。
+下一階段使用同一批合成案例驗證免費宿主與真實模型，通過後才連接私人 LINE 及 Google 測試帳號。實作邊界見 [Agent 設計](../design/agent-design.md)，平台限制見 [技術評估](../research/technology-platform-evaluation.md)。
 
 
 2026-12-02 最新進度：已完成 LINE 本機收件原型：原始內容驗簽、伺服器白名單身分、整批保存及重送去重。型別檢查、179 項離線測試與三個本機示範通過。尚未接上真實 LINE、Agent 工作者或 Google。詳見 [LINE 本機收件原型](line-webhook-prototype.md)。
 
-新增繁中口語套件後，真模型仍有過度補問；同名案個別測試通過，唯讀案逾時，衝突案尚未執行，不能宣稱整組通過。詳見 [繁中口語案例驗證](zh-scenarios-verification.md)。
+新增繁中口語套件後，真模型仍有過度補問；同名案個別測試通過，唯讀案逾時，衝突案尚未執行，不能宣稱整組通過。詳見 [繁中口語案例驗證](../verification/zh-scenarios-verification.md)。
 
 `npm run demo:clarification` 使用固定合成步驟展示補問接續；`npm run demo:line-webhook` 在本機自行送出合成簽章請求後結束，不是持續運作的 LINE 服務。

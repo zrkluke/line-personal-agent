@@ -26,7 +26,7 @@ Workers 用 `OPENAI_MODEL` 指定支援 Chat Completions 工具呼叫的模型�
 
 模型請求只送往 OpenAI 的固定端點，收到重新導向時結束本輪呼叫。每次呼叫沿用 600 token 輸出上限，包含推理 token，並傳送 `store: false`。[OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 
-本機測試自動注入合成金鑰與模型名稱。真模型測試須另行確認模型、用量額度與資料政策，並先用合成案件驗證。 [部署架構](deployment-architecture.md)
+本機測試自動注入合成金鑰與模型名稱。真模型測試須另行確認模型、用量額度與資料政策，並先用合成案件驗證。 [部署架構](../design/deployment-architecture.md)
 
 ## 驗證範圍
 

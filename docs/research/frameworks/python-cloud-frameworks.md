@@ -1,6 +1,6 @@
 # Google ADK、Pydantic AI 與 Strands Agents 比較
 
-查證日期為 2026-11-03，專案基準為 `bd6b7b8cb577a0c80fe5d8ddc56d3877e5a70a82`。本文件比較三個 Python 路線能替雲端 LINE 法務助理省下哪些工作，以及哪些責任仍留在應用程式。需求以 [R01 至 R15 與 F01 至 F12](../requirements-and-acceptance.md) 為準。
+查證日期為 2026-11-03，專案基準為 `bd6b7b8cb577a0c80fe5d8ddc56d3877e5a70a82`。本文件比較三個 Python 路線能替雲端 LINE 法務助理省下哪些工作，以及哪些責任仍留在應用程式。需求以 [R01 至 R15 與 F01 至 F12](../../design/requirements-and-acceptance.md) 為準。
 
 本輪只有官方文件與公開原始碼研究，沒有安裝框架、建立金鑰、部署、呼叫模型或連接私人 Google 資料。以下「適合」都是設計判斷，不是驗收通過。工作完成條件是三項比較、全部需求對照、來源與待測缺口皆有記錄。
 
