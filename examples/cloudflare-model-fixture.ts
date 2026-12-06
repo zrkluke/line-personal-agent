@@ -34,12 +34,37 @@ async function lineReply(request: Request) {
   return Response.json({}, { headers: { 'x-line-request-id': 'receipt-' + body.replyToken } });
 }
 
+let driveTokenCount = 0;
+async function refreshDriveToken(request: Request) {
+  if (request.method !== 'POST' || !request.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) {
+    return new Response(null, { status: 403 });
+  }
+  const form = new URLSearchParams(await request.text());
+  const settings = z.strictObject({
+    client_id: z.literal('fixture-drive-client'),
+    client_secret: z.literal('fixture-drive-client-secret'),
+    grant_type: z.literal('refresh_token'),
+    refresh_token: z.enum(['fixture-drive-refresh', 'fixture-revoked-refresh']),
+  }).parse(Object.fromEntries(form));
+  if (settings.refresh_token === 'fixture-revoked-refresh') {
+    console.log('TEST_DRIVE_REFRESH_REJECTED');
+    return Response.json({ error: 'invalid_grant', error_description: 'provider-private-drive-fixture' }, { status: 400 });
+  }
+  const generation = ++driveTokenCount;
+  console.log('TEST_DRIVE_REFRESH ' + generation);
+  return Response.json({ access_token: 'fixture-drive-access-' + generation, token_type: 'Bearer',
+    expires_in: generation === 1 ? 1 : 3600, scope: 'https://www.googleapis.com/auth/drive.file' });
+}
+
 async function drive(request: Request, url: URL) {
-  if (request.headers.get('authorization') !== 'Bearer fixture-drive-access') return new Response(null, { status: 403 });
+  const generation = request.headers.get('authorization')?.match(/^Bearer fixture-drive-access-(\d+)$/)?.[1];
+  if (!generation || Number(generation) !== driveTokenCount) return new Response(null, { status: 403 });
+  console.log('TEST_DRIVE_AUTH ' + request.method + ' ' + generation);
   if (request.method === 'GET' && url.pathname.startsWith('/drive/v3/files/')) {
     const id = url.pathname.split('/').at(-1);
     z.string().regex(/^fixture-folder-[a-z]+$/).parse(id);
     z.literal('id,mimeType,shared,ownedByMe,trashed,driveId,capabilities(canAddChildren)').parse(url.searchParams.get('fields'));
+    if (id === 'fixture-folder-slow' && generation === '2') return new Response(null, { status: 401 });
     console.log('TEST_DRIVE_FOLDER ' + id);
     if (id === 'fixture-folder-slow') await new Promise(resolve => setTimeout(resolve, 1500));
     return Response.json({ id, mimeType: 'application/vnd.google-apps.folder', trashed: false, ownedByMe: true,
@@ -74,6 +99,7 @@ function toolReply(name: string, args: unknown) {
 export default {
   async fetch(request: Request) {
     if (request.url === 'https://api.line.me/v2/bot/message/reply') return lineReply(request);
+    if (request.url === 'https://oauth2.googleapis.com/token') return refreshDriveToken(request);
     const url = new URL(request.url);
     if (url.origin === 'https://www.googleapis.com') return drive(request, url);
     if (request.url === 'https://redirect.invalid/fixture') console.log('TEST_OPENAI_REDIRECT_FOLLOWED');

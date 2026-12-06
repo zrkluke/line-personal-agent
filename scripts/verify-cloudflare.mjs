@@ -22,6 +22,7 @@ const legacyState = path.join(sandbox, 'legacy-state');
 const deliveryState = path.join(sandbox, 'delivery-state');
 const replyApiState = path.join(sandbox, 'reply-api-state');
 const driveState = path.join(sandbox, 'drive-state');
+const revokedDriveState = path.join(sandbox, 'revoked-drive-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 let runtime;
@@ -153,6 +154,14 @@ function driveFolderReads() {
   return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_FOLDER (.+)$/gm)].map(([, folder]) => folder);
 }
 
+function driveRefreshes() {
+  return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_REFRESH (\d+)$/gm)].map(([, generation]) => Number(generation));
+}
+
+function driveAuthorizations() {
+  return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_AUTH (.+)$/gm)].map(([, request]) => request);
+}
+
 function modelRequests() {
   return runtime.diagnostics.match(/TEST_OPENAI_REQUEST/g)?.length ?? 0;
 }
@@ -214,7 +223,8 @@ function setDriveFolder(folder) {
 }
 
 try {
-  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState), mkdir(replyApiState), mkdir(driveState)]);
+  await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState),
+    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -223,7 +233,7 @@ try {
     build({ ...bundleOptions, entryPoints: ['examples/cloudflare-model-fixture.ts'], outfile: path.join(sandbox, 'model.mjs') }),
   ]);
   const stringBinding = (name, value) => `(name = "${name}", text = ${JSON.stringify(value)})`;
-  const config = (bundle, apiKey, channelAccessToken = '', driveAccessToken = '') => `using Workerd = import "/workerd/workerd.capnp";
+  const config = (bundle, apiKey, channelAccessToken = '', driveRefreshToken = '') => `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
   services = [
     (name = "worker", worker = (
@@ -237,7 +247,10 @@ const config :Workerd.Config = (
         }))}, ${stringBinding('OPENAI_MODEL', 'gpt-6-luna')},
         ${stringBinding('OPENAI_API_KEY', apiKey)},
         ${stringBinding('LINE_CHANNEL_ACCESS_TOKEN', channelAccessToken)},
-        ${stringBinding('GOOGLE_DRIVE_ACCESS_TOKEN', driveAccessToken)}],
+        ${stringBinding('GOOGLE_DRIVE_ACCESS_TOKEN', driveRefreshToken ? 'fixture-never-use-static' : '')},
+        ${stringBinding('GOOGLE_OAUTH_CLIENT_ID', 'fixture-drive-client')},
+        ${stringBinding('GOOGLE_OAUTH_CLIENT_SECRET', 'fixture-drive-client-secret')},
+        ${stringBinding('GOOGLE_DRIVE_REFRESH_TOKEN', driveRefreshToken)}],
       durableObjectNamespaces = [(className = "${binding.class_name}", uniqueKey = "line-worker-verify", enableSql = true)],
       durableObjectStorage = (localDisk = "state"), globalOutbound = "model-fixture",
     )),
@@ -254,7 +267,8 @@ const config :Workerd.Config = (
     writeFile(path.join(sandbox, 'test.capnp'), config('bundle.mjs', 'fixture-openai-key')),
     writeFile(path.join(sandbox, 'production.capnp'), config('production.mjs', '')),
     writeFile(path.join(sandbox, 'reply-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access')),
-    writeFile(path.join(sandbox, 'drive-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access', 'fixture-drive-access')),
+    writeFile(path.join(sandbox, 'drive-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access', 'fixture-drive-refresh')),
+    writeFile(path.join(sandbox, 'drive-revoked.capnp'), config('bundle.mjs', 'fixture-openai-key', '', 'fixture-revoked-refresh')),
   ]);
   await start('production.capnp', prodState);
   await checkStatus(fetch(runtime.origin + '/__verify-inbox'), 404);
@@ -620,12 +634,15 @@ const config :Workerd.Config = (
   await submitAndDrain(drivePostback('drive-wrong-user', driveApprove, synthetic.otherUser));
   assert.deepEqual(driveFolderReads(), []);
   assert.deepEqual(driveUploads(), []);
+  assert.deepEqual(driveRefreshes(), []);
 
   const driveClick = drivePostback('drive-approve', driveApprove);
   const driveFinished = await submitAndDrain(driveClick, drivePostback('drive-approve-again', driveApprove));
   assert.deepEqual(driveFinished.operations, [{ operationKey, state: 'succeeded' }], runtime.diagnostics);
   assert.deepEqual(driveFinished.archiveReceipts, [{ operationKey, receipt: 'receipt-fixture-folder-a' }]);
   assert.deepEqual(driveFolderReads(), ['fixture-folder-a']);
+  assert.deepEqual(driveRefreshes(), [1]);
+  assert.deepEqual(driveAuthorizations(), ['GET 1', 'POST 1']);
   assert.deepEqual(driveUploads(), [{
     excerpt: '合成來源摘錄',
     metadata: { name: '來源摘錄-source-a-v1.txt', description: '案件 case-a，來源 source-a 第 1 版摘錄',
@@ -643,6 +660,8 @@ const config :Workerd.Config = (
   assert.ok(shared.operations.some(op => op.operationKey === sharedKey && op.state === 'blocked'));
   assert.equal(driveFolderReads().at(-1), 'fixture-folder-shared');
   assert.equal(driveUploads().length, 1);
+  assert.deepEqual(driveRefreshes(), [1, 2]);
+  assert.equal(driveAuthorizations().at(-1), 'GET 2');
 
   await setDriveFolder('slow');
   const revokedApprove = await selectArchive('slow');
@@ -656,6 +675,8 @@ const config :Workerd.Config = (
   const revokedKey = draft(revokedArchive, 'drive-revoked-approve').operation.operationKey;
   assert.ok(revokedArchive.operations.some(op => op.operationKey === revokedKey && op.state === 'blocked'));
   assert.equal(driveUploads().length, 1);
+  assert.deepEqual(driveRefreshes(), [1, 2, 3]);
+  assert.deepEqual(driveAuthorizations().slice(-2), ['GET 2', 'GET 3']);
   await checkStatus(fixture('source-access', { method: 'PUT' }), 204);
   console.log('PASS Drive blocks a shared destination and rechecks source permission after the folder lookup');
 
@@ -668,6 +689,8 @@ const config :Workerd.Config = (
   await checkStatus(signed(packet({ ...ambiguousClick, deliveryContext: { isRedelivery: true } })), 200);
   await submitAndDrain(drivePostback('drive-ambiguous-approve-again', ambiguousApprove));
   assert.equal(driveUploads().length, 2);
+  assert.deepEqual(driveRefreshes(), [1, 2, 3]);
+  assert.equal(driveAuthorizations().at(-1), 'POST 3');
   console.log('PASS ambiguous Drive responses are recorded once without another upload');
 
   await setDriveFolder('interrupted');
@@ -689,6 +712,18 @@ const config :Workerd.Config = (
   assert.deepEqual(recoveredArchive.archiveReceipts, driveFinished.archiveReceipts);
   assert.deepEqual(driveUploads(), []);
   console.log('PASS restarting without a Drive secret recovers an interrupted upload without writing again');
+  await stop();
+
+  await start('drive-revoked.capnp', revokedDriveState);
+  const credentialApprove = await selectArchive('revoked');
+  const refusedArchive = await submitAndDrain(postback('drive-refused-approve', credentialApprove));
+  const refusedKey = draft(refusedArchive, 'drive-refused-approve').operation.operationKey;
+  assert.ok(refusedArchive.operations.some(op => op.operationKey === refusedKey && op.state === 'blocked'));
+  assert.match(runtime.diagnostics, /^TEST_DRIVE_REFRESH_REJECTED$/m);
+  assert.doesNotMatch(runtime.diagnostics, /provider-private-drive-fixture/);
+  assert.deepEqual(driveAuthorizations(), []);
+  assert.deepEqual(driveUploads(), []);
+  console.log('PASS OAuth renews expired and unauthorized tokens, reuses the renewed one, and blocks uploads after refresh revocation');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

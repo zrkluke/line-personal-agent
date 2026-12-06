@@ -12,6 +12,7 @@ import { schema } from '../schema.js';
 import { readChannel, type WorkerEnv } from './config.js';
 import { DriveArchiveQueue, driveArchiveSchema } from './drive-archive-queue.js';
 import { createDriveArchive } from './google-drive.js';
+import { createDriveAccess } from './google-oauth.js';
 import { createOpenAiModel } from './openai-model.js';
 import { createLineReplySender, replyCredential, type WorkerReplySender } from './line-messaging.js';
 
@@ -70,7 +71,7 @@ export class LineInboxObject {
     this.storage = ctx.storage;
     this.externalModel = createOpenAiModel(env);
     this.lineSender = createLineReplySender(env.LINE_CHANNEL_ACCESS_TOKEN);
-    this.driveArchive = createDriveArchive(env.GOOGLE_DRIVE_ACCESS_TOKEN);
+    this.driveArchive = createDriveArchive(createDriveAccess(env));
     this.sql = {
       one: (query, ...args) => this.storage.sql.exec(query, ...args).toArray()[0],
       all: (query, ...args) => this.storage.sql.exec(query, ...args).toArray(),
