@@ -27,6 +27,7 @@ const attachmentState = path.join(sandbox, 'attachment-state');
 const rejectionState = path.join(sandbox, 'rejection-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
+const bytes = [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a];
 let runtime;
 
 function event(id, text = '本機測試 📝') {
@@ -826,7 +827,6 @@ const config :Workerd.Config = (
   const fileOperationKey = draft(completedFile, 'file-approve').operation.operationKey;
   assert.deepEqual(completedFile.operations, [{ operationKey: fileOperationKey, state: 'succeeded' }]);
   assert.deepEqual(completedFile.archiveReceipts, [{ operationKey: fileOperationKey, receipt: 'receipt-fixture-folder-b' }]);
-  const bytes = [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a];
   assert.deepEqual(driveBinaryUploads(), [{ bytes, metadata: {
     name: '合成附件.pdf', description: `案件 case-b，來源 ${selectedFile.proposal.sourceId} 第 1 版原檔`,
     mimeType: 'application/octet-stream', parents: ['fixture-folder-b'],
@@ -870,8 +870,9 @@ const config :Workerd.Config = (
   const lineMessage = id => lineMessagesFor(id)[0];
   const actionsIn = id => lineMessage(id)?.quickReply?.items.map(item => item.action);
   await attachmentAction(fileEvent('rejected-file'));
-  const badCase = pickCards('rejected-file')[0].action.data;
-  await attachmentAction(drivePostback('reject-select', badCase));
+  const [badCase, oldOtherCase] = pickCards('rejected-file');
+  const originalSelection = await attachmentAction(drivePostback('reject-select', badCase.action.data));
+  const originalProposal = draft(originalSelection, 'reject-select').proposal;
   const card = actionsIn('reject-select');
   assert.deepEqual(card?.map(action => action.label), ['批准歸檔', '拒絕']);
   const [previousApproval, reject] = card;
@@ -898,28 +899,43 @@ const config :Workerd.Config = (
   assert.equal(modelRequests(), priorModelRequests + 2);
   const explicit = { ...event('explicit-reason', '選錯案件了'), timestamp: 1002, replyToken: 'fixture-reply-explicit-reason' };
   const advised = await attachmentAction(explicit);
-  assert.match(lineMessage('explicit-reason')?.text, /已記錄.*重新傳送附件.*正確案件.*另行批准/);
+  assert.match(lineMessage('explicit-reason')?.text, /使用原附件.*重新選案.*另行批准/);
+  const reselectionCards = pickCards('explicit-reason');
+  assert.deepEqual(reselectionCards.map(({ detail, action }) => [detail, action.label]), [['案號 case-b', '選這案']]);
   assert.equal(modelRequests(), priorModelRequests + 3);
   assert.deepEqual(advised.operations, []);
   assert.deepEqual(driveBinaryUploads(), []);
   const afterGuidance = await attachmentAction({ ...event('after-guidance'), timestamp: 1003 });
   assert.equal(draft(afterGuidance, 'after-guidance').kind, 'ask');
 
-  await attachmentAction(fileEvent('corrected-file'));
-  const correctCase = pickCards('corrected-file')[1].action.data;
-  const reselection = await attachmentAction(drivePostback('corrected-select', correctCase));
+  const correctCase = reselectionCards[0].action.data;
+  assert.notEqual(correctCase, oldOtherCase.action.data);
+  const reselection = await attachmentAction(drivePostback('foreign-reselect', correctCase, synthetic.otherUser),
+    drivePostback('old-other-case', oldOtherCase.action.data),
+    drivePostback('corrected-select', correctCase), drivePostback('repeat-reselect', correctCase),
+    drivePostback('repeat-stale-approval', previousApproval.data));
+  assert.deepEqual(draft(reselection, 'foreign-reselect'), { kind: 'unfinished' });
+  assert.deepEqual(draft(reselection, 'old-other-case'), { kind: 'unfinished' });
+  assert.deepEqual(draft(reselection, 'repeat-stale-approval'), { kind: 'unfinished' });
+  const correctedProposal = draft(reselection, 'corrected-select').proposal;
+  assert.equal(correctedProposal.sourceId, originalProposal.sourceId);
+  assert.equal(correctedProposal.sourceVersion, originalProposal.sourceVersion + 1);
+  assert.notEqual(correctedProposal.proposalId, originalProposal.proposalId);
+  assert.deepEqual(draft(reselection, 'repeat-reselect').proposal, correctedProposal);
   assert.match(lineMessage('corrected-select')?.text, /案件 case-b/);
   assert.deepEqual(reselection.operations, []);
+  assert.deepEqual(lineFileReads(), ['message-rejected-file']);
   const replacementApproval = actionsIn('corrected-select')?.[0].data;
   assert.notEqual(replacementApproval, previousApproval.data);
   const corrected = await attachmentAction(drivePostback('corrected-approve', replacementApproval));
   assert.equal(corrected.operations.length, 1);
   assert.equal(corrected.operations[0].state, 'succeeded');
-  assert.deepEqual(driveBinaryUploads().map(upload => upload.metadata.parents), [['fixture-folder-b']]);
-  console.log('PASS LINE rejection scopes the actor, blocks stale approval, clarifies, and requires separate approval on a corrected case');
+  assert.deepEqual(driveBinaryUploads().map(upload => [upload.bytes, upload.metadata.parents]), [[bytes, ['fixture-folder-b']]]);
+  console.log('PASS LINE reselects the original file, blocks stale cards, and uploads once after separate approval');
 
   await checkStatus(fixture('attachment-cases', { method: 'POST', body: JSON.stringify('overflow') }), 204);
-  await attachmentAction(fileEvent('paged-file'));
+  const pagedFile = fileEvent('paged-file');
+  await attachmentAction(pagedFile);
   const firstPage = pickCards('paged-file');
   assert.equal(firstPage.length, 11);
   assert.deepEqual([firstPage[2].title, firstPage[2].detail, firstPage[2].action.label], ['合成分頁案件 1', undefined, '選這案']);
@@ -941,12 +957,24 @@ const config :Workerd.Config = (
   await stop();
   await start('attachment-api.capnp', rejectionState);
   const noModel = await attachmentAction(drivePostback('no-model-reject', noModelReject),
-    { ...event('no-model-reason', '資料不齊'), replyToken: 'fixture-reply-no-model-reason' });
+    { ...event('no-model-reason', '不對'), replyToken: 'fixture-reply-no-model-reason' });
   assert.equal(draft(noModel, 'no-model-reason').kind, 'rejection-guidance');
   assert.match(lineMessage('no-model-reason')?.text, /已記錄拒絕原因.*請直接補充/);
   assert.equal(modelRequests(), 0);
   assert.deepEqual(noModel.operations, pagedSelection.operations);
   console.log('PASS an unprefixed rejection reason receives fallback guidance without a configured model');
+  await stop();
+  await start('drive-api.capnp', rejectionState);
+  const restoredReason = { ...event('restored-reason', '選錯案件了'), timestamp: 1001, replyToken: 'fixture-reply-restored-reason' };
+  await attachmentAction(restoredReason);
+  const firstChoice = pickCards('restored-reason')[0].action.data;
+  await checkStatus(signed(packet(unsendFile('withdraw-reselect-file', pagedFile))), 200);
+  const unavailable = await attachmentAction(drivePostback('unavailable-reselect', firstChoice));
+  assert.deepEqual(draft(unavailable, 'unavailable-reselect'), { kind: 'attachment-unavailable', reselection: true });
+  assert.match(lineMessage('unavailable-reselect')?.text, /原附件已無法使用.*請重新傳送附件/);
+  assert.deepEqual(unavailable.operations, pagedSelection.operations);
+  assert.deepEqual(driveBinaryUploads(), []);
+  console.log('PASS withdrawing the original attachment invalidates its reselection card and prompts a resend');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

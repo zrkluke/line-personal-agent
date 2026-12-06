@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { archiveSelection, caseId, eventId, operation, proposal, source, sourceId } from './domain.js';
+import { archiveSelection, attachmentChoice, caseId, eventId, operation, proposal, source } from './domain.js';
 import { lineActionData } from './line-events.js';
 
 const button = z.object({ type: z.literal('postback'), label: z.string(), data: lineActionData });
@@ -10,9 +10,9 @@ export const replyDraft = z.discriminatedUnion('kind', [
     archiveCandidate: archiveSelection.pick({ caseId: true, sourceId: true, sourceVersion: true }).optional(),
     button: button.optional() }),
   z.object({ kind: z.literal('answer'), source }),
-  z.object({ kind: z.literal('attachment'), sourceId, choices: z.array(z.object({ caseId, button })).max(10),
+  attachmentChoice.extend({ kind: z.literal('attachment'), choices: z.array(z.object({ caseId, button })).max(10),
     next: z.object({ after: caseId, button }).optional() }),
-  z.object({ kind: z.literal('attachment-unavailable') }),
+  z.object({ kind: z.literal('attachment-unavailable'), reselection: z.literal(true).optional() }),
   z.object({ kind: z.literal('pending'), proposal, button, rejectButton: button.optional() }),
   z.object({ kind: z.literal('rejection-prompt'), proposalId: proposal.shape.proposalId }),
   z.object({ kind: z.literal('rejection-guidance') }),

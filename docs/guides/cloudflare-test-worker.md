@@ -75,13 +75,14 @@ Google 對外部 OAuth 應用程式的「測試中」狀態發出效期 7 天的
 ## LINE 檔案附件本機驗證
 
 - Workers 接收已驗簽、白名單使用者私訊的 LINE 檔案。背景工作優先用訊息 ID 取得原檔，核對實際大小後把原檔與 SHA-256 暫存在 Durable Object。首版本機範圍為 1 MiB 以內的檔案，原檔暫存 15 分鐘。取得失敗時請使用者重新傳送。 [LINE 取得附件](https://developers.line.biz/en/reference/messaging-api/nojs/#get-content)
-- LINE 將案名和「選這案」放在同一張 Flex 卡。只顯示操作者有權使用的案件，同名或截短的案名會加上案號。一頁最多顯示 10 個案件，可按「更多案件」查看下一頁。選案會建立待批准提案，批准卡顯示原檔名、大小、案件及目的地。首次選案會固定該附件的案件，選錯時可重傳檔案並重新選案。 [LINE Flex 卡片](https://developers.line.biz/en/docs/messaging-api/flex-message-elements/)
+- LINE 將案名和「選這案」放在同一張 Flex 卡。只顯示操作者有權使用的案件，同名或截短的案名會加上案號。一頁最多顯示 10 個案件，可按「更多案件」查看下一頁。選案會建立待批准提案，批准卡顯示原檔名、大小、案件及目的地。 [LINE Flex 卡片](https://developers.line.biz/en/docs/messaging-api/flex-message-elements/)
 - 獨立批准後，Worker 在上傳前重驗來源、批准和目的地，再將原始位元組、檔名及 SHA-256 保存至私人 Drive 資料夾。LINE 收回會清除暫存原檔，並使尚未送出的歸檔失效。驗證用含 NUL 與非 UTF-8 位元組的合成檔，覆蓋重啟、跨帳號操作、重送和收回。 [LINE 收回事件](https://developers.line.biz/en/reference/messaging-api/nojs/#unsend-event) · [Drive 多部分上傳](https://developers.google.com/workspace/drive/api/guides/manage-uploads#multipart)
 
 ## 拒絕歸檔提案
 
 - 在待批准卡按「拒絕」後，原批准按鈕立即失效。請在 15 分鐘內直接回覆，例如「選錯案件了」。同一 LINE 帳號一次處理一張待填原因的提案。
 - Worker 先保存原因，再請 Agent 判斷下一步。若原因不清楚，Agent 會補問，可直接回覆補充。Agent 可以引導重新選案、補傳資料或結束歸檔。若重新提出歸檔，須另行批准新提案。
+- 若選錯案件且原附件仍在暫存，LINE 會在拒絕回覆中顯示可改選的案件。選案後沿用原附件並建立新提案，舊卡失效。暫存期限從第一次收件起算。原附件過期或已收回時，須重新傳送。
 
 ## 2026-12-06 雲端部署與 LINE 實測
 

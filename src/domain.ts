@@ -32,6 +32,8 @@ export const archiveSelection = z.strictObject({
   intent: z.literal('propose-archive'), actorId, eventId, requestEventId: eventId,
   revision: z.literal(1), caseId, sourceId, sourceVersion: version,
 });
+export const attachmentChoice = z.object({ sourceId, reselectionEventId: eventId.optional() });
+export type AttachmentChoice = z.infer<typeof attachmentChoice>;
 
 export type Ask = {
   kind: 'ask'; question: string; requestEventId: EventId; revision: 1; expiresAt: number;

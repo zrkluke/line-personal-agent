@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   actorId, approval, archiveSelection, caseId, caseSummary, eventId, operation, operationKey, proposal,
-  Rejected, source, sourceId, version, type ActorId, type Ask, type CaseId, type EventId,
+  Rejected, source, sourceId, version, type ActorId, type Ask, type AttachmentChoice, type CaseId, type EventId,
   type Operation, type OperationKey, type Proposal, type ProposalId, type Request,
   type Source, type SourceId,
 } from './domain.js';
@@ -204,7 +204,7 @@ export class CaseLedger {
     const target = this.sql.one('SELECT 1 FROM cases WHERE caseId=? AND destination=?', p.caseId, p.destination);
     const attachment = attachmentMetadata(this.sql, p.sourceId);
     if (!target || current.version !== p.sourceVersion || p.expiresAt <= this.now()
-      || (attachment && (!attachment.available || attachment.expiresAt <= this.now() || p.sourceVersion !== 1))) {
+      || (attachment && (!attachment.available || attachment.expiresAt <= this.now()))) {
       throw new Rejected('提案已過期，或來源、目的地已變更');
     }
     return current;
@@ -269,11 +269,12 @@ export class CaseLedger {
     return snapshot;
   }
 
-  attachmentCases(actor: ActorId, after: CaseId | null) {
+  attachmentCases(actor: ActorId, after: CaseId | null, excluded: CaseId | null = null) {
     return this.sql.all(`
       SELECT c.caseId,c.name FROM cases c JOIN case_access a USING(caseId)
-      WHERE a.actorId=? AND (? IS NULL OR c.caseId>?) ORDER BY c.caseId LIMIT 11
-    `, actor, after, after).map(row => caseSummary.parse(row));
+      WHERE a.actorId=? AND (? IS NULL OR c.caseId>?) AND (? IS NULL OR c.caseId<>?)
+      ORDER BY c.caseId LIMIT 11
+    `, actor, after, after, excluded, excluded).map(row => caseSummary.parse(row));
   }
 
   attachmentCasesForReply(actor: ActorId, ids: readonly CaseId[]) {
@@ -288,17 +289,45 @@ export class CaseLedger {
     `, JSON.stringify(ids), actor).map(row => attachmentCaseSummary.parse(row));
   }
 
-  selectAttachment(input: { eventId: EventId; actorId: ActorId; userId: string; sourceId: SourceId; caseId: CaseId }) {
+  attachmentReselection(actor: ActorId, id: SourceId, reason: EventId) {
+    const now = this.now();
+    const row = this.sql.one(`
+      SELECT p.* FROM proposal_rejection_reasons n JOIN proposal_rejections r USING(proposalId)
+      JOIN proposals p USING(proposalId) JOIN line_attachments l ON l.sourceId=p.sourceId
+      WHERE n.eventId=? AND n.decision='reselect' AND p.sourceId=? AND p.actorId=? AND r.expiresAt>?
+        AND l.actorId=p.actorId AND l.userId=r.userId AND l.destination=r.destination AND l.providerId=r.providerId
+        AND l.payload IS NOT NULL AND l.expiresAt>?
+        AND NOT EXISTS (
+          SELECT 1 FROM operation_approvals a JOIN proposals approved USING(proposalId)
+          WHERE approved.sourceId=p.sourceId
+        )
+    `, reason, id, actor, now, now);
+    if (!row) throw new Rejected('附件重選已失效');
+    const rejected = proposal.parse(row);
+    return this.sourceForReply(actor, { sourceId: id, caseId: rejected.caseId, version: rejected.sourceVersion });
+  }
+
+  selectAttachment(input: AttachmentChoice & { eventId: EventId; actorId: ActorId; userId: string; caseId: CaseId }) {
     return this.transaction(() => {
-      this.bindEvent(input.eventId, ['select-attachment', input.actorId, input.userId, input.sourceId, input.caseId]);
+      const { sourceId, caseId, reselectionEventId } = input;
+      const binding = ['select-attachment', input.actorId, input.userId, sourceId, caseId];
+      if (reselectionEventId) binding.push(reselectionEventId);
+      this.bindEvent(input.eventId, binding);
       const previous = this.proposalResult(input);
       if (previous) return previous;
-      const attachment = attachmentMetadata(this.sql, input.sourceId);
+      const attachment = attachmentMetadata(this.sql, sourceId);
       if (!attachment?.available || attachment.expiresAt <= this.now() || attachment.actorId !== input.actorId
         || attachment.userId !== input.userId) throw new Rejected('附件無法使用');
-      this.requireCaseAccess(input.actorId, input.caseId);
-      if (this.sql.one('SELECT 1 FROM sources WHERE sourceId=?', input.sourceId)) throw new Rejected('附件已選案');
-      const current = source.parse({ ...input, version: 1, excerpt: `LINE 附件 ${attachment.fileName}` });
+      this.requireCaseAccess(input.actorId, caseId);
+      if (reselectionEventId) {
+        const original = this.attachmentReselection(input.actorId, sourceId, reselectionEventId);
+        if (original.caseId === caseId) throw new Rejected('請選擇其他案件');
+        const current = source.parse({ ...original, caseId, version: original.version + 1 });
+        this.sql.write('UPDATE sources SET caseId=?,version=? WHERE sourceId=?', caseId, current.version, sourceId);
+        return { kind: 'pending', proposal: this.insertProposal(input, current, '操作者已為原始 LINE 附件重新選案。') } as const;
+      }
+      if (this.sql.one('SELECT 1 FROM sources WHERE sourceId=?', sourceId)) throw new Rejected('附件已選案');
+      const current = source.parse({ sourceId, caseId, version: 1, excerpt: `LINE 附件 ${attachment.fileName}` });
       this.sql.write('INSERT INTO sources VALUES (?,?,?,?,1)', current.sourceId, current.caseId, current.version, current.excerpt);
       this.sql.write('INSERT INTO source_access VALUES (?,?)', input.actorId, current.sourceId);
       return { kind: 'pending', proposal: this.insertProposal(input, current, '操作者已為原始 LINE 附件選案。') } as const;
@@ -340,6 +369,7 @@ export class CaseLedger {
           || cause.sourceId !== input.sourceId || cause.sourceVersion !== input.sourceVersion)) {
           throw new Rejected('選擇與本次核對的案件或來源不符，請送出新請求');
         }
+        if (attachmentMetadata(this.sql, input.sourceId)) throw new Rejected('請使用 LINE 附件的選案卡');
         const current = this.lookupSource(owner, input.sourceId);
         if (current.caseId !== input.caseId || current.version !== input.sourceVersion) {
           throw new Rejected('案件或來源版本不符');

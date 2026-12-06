@@ -283,14 +283,14 @@ export class LineInboxObject {
     if (stored) {
       if (stored.fileName !== event.file.name || stored.byteCount !== event.file.size || !stored.available
         || stored.expiresAt <= Date.now()) return { kind: 'attachment-unavailable' };
-      return workflow.attachmentChoices(event, id);
+      return workflow.attachmentChoices(event, { sourceId: id });
     }
     const bytes = await this.fileReader?.(event.file);
     current();
     if (!bytes || isLineFileUnsent(this.sql, event) || !storeLineAttachment(this.sql, event, bytes, Date.now())) {
       return { kind: 'attachment-unavailable' };
     }
-    return workflow.attachmentChoices(event, id);
+    return workflow.attachmentChoices(event, { sourceId: id });
   }
 
   private workflow(channel: ReturnType<typeof readChannel>, guard?: () => void) {

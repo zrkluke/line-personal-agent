@@ -6,9 +6,10 @@ import test from 'node:test';
 import { script } from '../examples/synthetic.js';
 import { assess } from '../src/agent.js';
 import { DriveArchiveQueue, driveArchiveSchema } from '../src/cloudflare/drive-archive-queue.js';
-import { actorId, caseId, eventId, Rejected, request, type Archive } from '../src/domain.js';
+import { actorId, caseId, eventId, Rejected, request, type Archive, type Proposal } from '../src/domain.js';
 import { storeLineAttachment } from '../src/line-attachments.js';
 import { lineFileEvent } from '../src/line-events.js';
+import { LineRejections } from '../src/line-rejections.js';
 import { nodeCaseSql } from '../src/node-case-sql.js';
 import { click, propose, setup, startWorker, turn } from './helpers.js';
 
@@ -258,6 +259,55 @@ test('已批准的 LINE 附件只可在原頻道與 provider 派送', t => {
   assert.equal(queue.contentForUpload(claim, { ...channel, providerId: 'other-provider' }), undefined);
   assert.equal(queue.contentForUpload(claim, { ...channel, destination: 'other-bot' }), undefined);
   assert.equal(queue.contentForUpload(claim, channel)?.kind, 'file');
+});
+
+test('同一原附件可改案再選回，重選卡只對應它所拒絕的版本', t => {
+  const { db, service, clock } = setup(t);
+  const sql = nodeCaseSql(db);
+  const event = lineFileEvent.parse({
+    destination: 'fixture-bot', providerId: 'fixture-provider', webhookEventId: 'file-reselect',
+    userId: 'user-a', actorId: 'lawyer-a', timestamp: clock.now,
+    file: { messageId: 'reselect-file', name: '合成附件.pdf', size: 2 },
+  });
+  const file = storeLineAttachment(sql, event, new Uint8Array([0, 255]), clock.now);
+  assert.ok(file);
+  const rejections = new LineRejections(sql, service, () => clock.now);
+  const target = { actorId: event.actorId, userId: event.userId, sourceId: file };
+  const original = service.selectAttachment({ ...target, eventId: eventId.parse('pick-a'), caseId: caseId.parse('case-a') });
+  assert.equal(original.kind, 'pending');
+  function reject(proposal: Proposal, key: string) {
+    assert.equal(rejections.start(event, proposal), 'rejected');
+    const id = eventId.parse(key);
+    assert.ok(rejections.recordReason(event, id, '選錯案件了'));
+    rejections.saveDecision(event, id, 'reselect');
+    return id;
+  }
+  const firstReason = reject(original.proposal, 'reason-a');
+  const pickB = { ...target, eventId: eventId.parse('pick-b'), caseId: caseId.parse('case-b'), reselectionEventId: firstReason };
+  assert.throws(() => service.approve({ ...click(original.proposal), eventId: 'approve-original' }), /提案已拒絕/);
+  assert.throws(() => service.selectAttachment({ ...pickB, userId: 'another-line-user' }), Rejected);
+  assert.throws(() => service.selectAttachment({ ...pickB, caseId: caseId.parse('case-private') }), Rejected);
+  db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'");
+  assert.throws(() => service.selectAttachment(pickB), Rejected);
+  db.exec("INSERT INTO case_access VALUES ('lawyer-a','case-a')");
+  const corrected = service.selectAttachment(pickB);
+  assert.equal(corrected.kind, 'pending');
+  assert.deepEqual(service.selectAttachment(pickB), corrected);
+  assert.equal(corrected.proposal.sourceVersion, 2);
+  assert.throws(() => service.selectAttachment({ ...pickB, eventId: eventId.parse('stale-b') }), Rejected);
+
+  const secondReason = reject(corrected.proposal, 'reason-b');
+  const pickAAgain = { ...target, eventId: eventId.parse('pick-a-again'), caseId: caseId.parse('case-a'),
+    reselectionEventId: secondReason };
+  const selectedAgain = service.selectAttachment(pickAAgain);
+  assert.equal(selectedAgain.kind, 'pending');
+  assert.equal(selectedAgain.proposal.sourceId, file);
+  assert.equal(selectedAgain.proposal.sourceVersion, 3);
+  assert.throws(() => service.approve({ ...click(corrected.proposal), eventId: 'approve-corrected' }), /提案已拒絕/);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM operations').get()?.count, 0);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM line_attachments').get()?.count, 1);
+  clock.now += 15 * 60_000;
+  assert.throws(() => service.approve({ ...click(selectedAgain.proposal), eventId: 'approve-expired' }), /提案已過期/);
 });
 
 test('派送被擋後，只有新的有效批准事件可重新排入', async t => {

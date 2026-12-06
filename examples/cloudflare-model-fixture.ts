@@ -66,7 +66,7 @@ function lineFileContent(request: Request, url: URL) {
   }
   const id = z.string().regex(/^\/v2\/bot\/message\/message-([a-z-]+)\/content$/).parse(url.pathname).split('/')[4];
   console.log('TEST_LINE_FILE ' + id);
-  return ['message-archive-file', 'message-withdrawn-file', 'message-rejected-file', 'message-corrected-file',
+  return ['message-archive-file', 'message-withdrawn-file', 'message-rejected-file',
     'message-paged-file'].includes(id ?? '')
     ? new Response(sampleLineFile) : new Response(null, { status: 404 });
 }
