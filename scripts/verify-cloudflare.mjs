@@ -875,30 +875,35 @@ const config :Workerd.Config = (
   const card = actionsIn('reject-select');
   assert.deepEqual(card?.map(action => action.label), ['批准歸檔', '拒絕']);
   const [previousApproval, reject] = card;
-  const rejected = await attachmentAction(drivePostback('foreign-reject', reject.data, synthetic.otherUser),
+  const olderText = { ...event('before-rejection', '這是拒絕前提的一般請求'), timestamp: 999 };
+  const rejected = await attachmentAction(olderText, drivePostback('foreign-reject', reject.data, synthetic.otherUser),
     drivePostback('reject-file', reject.data), drivePostback('duplicate-reject', reject.data),
     drivePostback('stale-approval', previousApproval.data));
+  assert.equal(draft(rejected, 'before-rejection').kind, 'ask');
   assert.deepEqual(draft(rejected, 'foreign-reject'), { kind: 'unfinished' });
   assert.equal(draft(rejected, 'reject-file').kind, 'rejection-prompt');
   assert.equal(draft(rejected, 'duplicate-reject').proposalId, draft(rejected, 'reject-file').proposalId);
   assert.deepEqual(draft(rejected, 'stale-approval'), { kind: 'unfinished' });
-  assert.match(lineMessage('reject-file')?.text, /已拒絕.*拒絕原因/);
+  assert.equal(lineMessage('reject-file')?.text, '已拒絕這張歸檔提案。請直接回覆原因。');
   assert.deepEqual(rejected.operations, []);
 
-  const vague = { ...event('vague-reason', '拒絕原因：不對'), replyToken: 'fixture-reply-vague-reason' };
-  const otherReason = { ...event('foreign-reason', '拒絕原因：不是這份'), replyToken: 'fixture-reply-foreign-reason',
+  const priorModelRequests = modelRequests();
+  const vague = { ...event('vague-reason', '不對'), timestamp: 1001, replyToken: 'fixture-reply-vague-reason' };
+  const otherReason = { ...event('foreign-reason', '不是這份'), timestamp: 1001, replyToken: 'fixture-reply-foreign-reason',
     source: { type: 'user', userId: synthetic.otherUser } };
-  await attachmentAction(otherReason, vague);
-  assert.match(lineMessage('foreign-reason')?.text, /沒有待填原因/);
-  assert.match(lineMessage('vague-reason')?.text, /已記錄.*需要改選案件.*補傳資料/);
+  const vagueOutcome = await attachmentAction(otherReason, vague);
+  assert.equal(draft(vagueOutcome, 'foreign-reason').kind, 'ask');
+  assert.match(lineMessage('vague-reason')?.text, /已記錄.*需要改選案件.*補傳資料.*請直接補充/);
   await checkStatus(signed(packet({ ...vague, deliveryContext: { isRedelivery: true } })), 200);
-  assert.equal(modelRequests(), 1);
-  const explicit = { ...event('explicit-reason', '拒絕原因：選錯案件了'), replyToken: 'fixture-reply-explicit-reason' };
+  assert.equal(modelRequests(), priorModelRequests + 2);
+  const explicit = { ...event('explicit-reason', '選錯案件了'), timestamp: 1002, replyToken: 'fixture-reply-explicit-reason' };
   const advised = await attachmentAction(explicit);
   assert.match(lineMessage('explicit-reason')?.text, /已記錄.*重新傳送附件.*正確案件.*另行批准/);
-  assert.equal(modelRequests(), 2);
+  assert.equal(modelRequests(), priorModelRequests + 3);
   assert.deepEqual(advised.operations, []);
   assert.deepEqual(driveBinaryUploads(), []);
+  const afterGuidance = await attachmentAction({ ...event('after-guidance'), timestamp: 1003 });
+  assert.equal(draft(afterGuidance, 'after-guidance').kind, 'ask');
 
   await attachmentAction(fileEvent('corrected-file'));
   const correctCase = pickCards('corrected-file')[1].action.data;
@@ -931,6 +936,17 @@ const config :Workerd.Config = (
   assert.deepEqual(pagedSelection.operations, paged.operations);
   assert.equal(driveBinaryUploads().length, 1);
   console.log('PASS card pagination preserves the case on each action, including long or repeated titles and separate approval');
+
+  const noModelReject = actionsIn('file-paged-select')[1].data;
+  await stop();
+  await start('attachment-api.capnp', rejectionState);
+  const noModel = await attachmentAction(drivePostback('no-model-reject', noModelReject),
+    { ...event('no-model-reason', '資料不齊'), replyToken: 'fixture-reply-no-model-reason' });
+  assert.equal(draft(noModel, 'no-model-reason').kind, 'rejection-guidance');
+  assert.match(lineMessage('no-model-reason')?.text, /已記錄拒絕原因.*請直接補充/);
+  assert.equal(modelRequests(), 0);
+  assert.deepEqual(noModel.operations, pagedSelection.operations);
+  console.log('PASS an unprefixed rejection reason receives fallback guidance without a configured model');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

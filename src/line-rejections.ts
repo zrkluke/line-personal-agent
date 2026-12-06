@@ -26,14 +26,15 @@ export class LineRejections {
     });
   }
 
-  private awaitingReason(event: LineInboxEvent) {
+  private awaitingReason(event: LineInboxEvent, sentAt: number | null = null) {
     const row = this.sql.one(`
       SELECT r.proposalId FROM proposal_rejections r JOIN proposals p USING(proposalId)
       WHERE r.destination=? AND r.providerId=? AND r.userId=? AND p.actorId=? AND r.expiresAt>?
+        AND (? IS NULL OR r.rejectedAt<=?)
         AND NOT EXISTS (
           SELECT 1 FROM proposal_rejection_reasons n WHERE n.proposalId=r.proposalId AND n.decision<>'clarify'
         )
-    `, ...scope(event), this.now());
+    `, ...scope(event), this.now(), sentAt, sentAt);
     return row && proposalId.parse(row.proposalId);
   }
 
@@ -65,7 +66,7 @@ export class LineRejections {
         }
       }
       this.sql.write('INSERT INTO proposal_rejections VALUES (?,?,?,?,?,?)',
-        id, event.destination, event.providerId, event.userId, now, now + reasonWindowMs);
+        id, event.destination, event.providerId, event.userId, Math.min(event.timestamp, now), now + reasonWindowMs);
       return 'rejected';
     });
   }
@@ -73,6 +74,11 @@ export class LineRejections {
   shouldPrompt(event: LineInboxEvent, id: ProposalId) {
     this.requireRejection(event, id);
     return this.awaitingReason(event) === id;
+  }
+
+  acceptsReason(event: LineInboxEvent, key: EventId) {
+    return this.awaitingReason(event, event.timestamp) !== undefined
+      || this.sql.one('SELECT 1 FROM proposal_rejection_reasons WHERE eventId=?', key) !== undefined;
   }
 
   private reasonForEvent(event: LineInboxEvent, key: EventId) {
@@ -87,7 +93,7 @@ export class LineRejections {
     return this.transaction(() => {
       const previous = this.reasonForEvent(event, key);
       if (previous && previous.reason !== reason) throw new Rejected('事件已綁定不同的拒絕原因');
-      const id = previous?.proposalId ?? this.awaitingReason(event);
+      const id = previous?.proposalId ?? this.awaitingReason(event, event.timestamp);
       if (!id) return;
       if (!previous) {
         if (this.sql.one('SELECT 1 FROM proposal_rejection_reasons WHERE proposalId=? AND decision IS NULL', id)) {

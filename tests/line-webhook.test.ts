@@ -332,11 +332,11 @@ test('已驗簽 LINE 拒絕只能由提案操作者送出，保存原因後重�
   assert.throws(() => actions.processPostback(foreign), Rejected);
   const prompt = workflow().processPostback(reject);
   assert.equal(prompt.kind, 'rejection-prompt');
-  assert.match(actions.messageForDelivery(reject, 'postback', 'synthetic-user', prompt).text, /已拒絕.*拒絕原因/);
+  assert.equal(actions.messageForDelivery(reject, 'postback', 'synthetic-user', prompt).text, '已拒絕這張歸檔提案。請直接回覆原因。');
   assert.throws(() => actions.processPostback(stale), /提案已拒絕/);
   assert.throws(() => actions.messageForDelivery(pick, 'postback', 'synthetic-user', pending), Rejected);
 
-  const reason = textEvent('reject-reason', '拒絕原因：這次不用歸檔了');
+  const reason = { ...textEvent('reject-reason', '這次不用歸檔了'), timestamp: 1_765_000_000_002 };
   const wrongUser = { ...textEvent('wrong-reason', '拒絕原因：改選案件'), source: { type: 'user', userId: 'alternate-account' } };
   assert.equal((await send(packet(wrongUser, reason))).status, 200);
   assert.deepEqual(await workflow().processText(key('wrong-reason'), script()), { kind: 'rejection-input', issue: 'no-pending' });
@@ -384,7 +384,8 @@ test('舊提案遭撤權又恢復後，拒絕原因仍綁定正在等候的新�
   db.exec("DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'");
   assert.equal((await reject('reject-b', second.rejectButton.data)).kind, 'rejection-prompt');
   db.exec("INSERT INTO source_access VALUES ('lawyer-a','source-a')");
-  assert.equal((await send(packet(textEvent('reason-b', '拒絕原因：案件乙不需歸檔')))).status, 200);
+  const reason = { ...textEvent('reason-b', '拒絕原因：案件乙不需歸檔'), timestamp: 1_765_000_000_002 };
+  assert.equal((await send(packet(reason))).status, 200);
   assert.deepEqual(await actions.processText(key('reason-b'), script(step(call('guideRejection', { decision: 'close' })))),
     { kind: 'rejection-guidance' });
   assert.equal(db.prepare('SELECT proposalId FROM proposal_rejection_reasons').get()?.proposalId, second.proposal.proposalId);

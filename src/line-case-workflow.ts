@@ -42,11 +42,11 @@ const operationText = {
   unknown: '歸檔結果待核對。',
 };
 
-const reasonInstruction = '請回覆「拒絕原因：」並接著輸入原因。';
+const reasonInstruction = '請直接回覆原因。';
 const reasonInputText = {
   busy: '目前還有一張已拒絕的提案待填原因。請先回覆該提案的拒絕原因，再回來拒絕這張。',
   'no-pending': '目前沒有待填原因的提案。請先在要拒絕的案件卡按「拒絕」。',
-  invalid: '請輸入 1 到 1000 字的拒絕原因。' + reasonInstruction,
+  invalid: '請輸入 1 到 1000 字的拒絕原因。',
   processing: '上一則拒絕原因還在處理。請等候回覆後再補充。',
 };
 
@@ -176,13 +176,17 @@ export class LineCaseWorkflow {
 
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
     const event = this.requireEvent(this.inbox.text(key));
+    if (this.isRejectionReason(event)) return this.processRejectionReason(event, model);
     const input = { actorId: event.actorId, eventId: requestId(event), prompt: event.text };
-    if (rejectionReasonPrefix.test(event.text.trim())) return this.processRejectionReason(event, model);
     const result = model === undefined ? this.restoreText(input) : await assess(this.cases, input, model);
     if (result.kind === 'pending') return { ...result, ...this.proposalButtons(event, result.proposal) };
     if (result.kind !== 'ask' || !result.archiveCandidate) return result;
     return { ...result, button: this.button(event, { kind: 'select', requestEventId: result.requestEventId,
       revision: result.revision, ...result.archiveCandidate }) };
+  }
+
+  isRejectionReason(event: LineTextEvent) {
+    return rejectionReasonPrefix.test(event.text.trim()) || this.rejections.acceptsReason(event, requestId(event));
   }
 
   private async processRejectionReason(event: LineTextEvent, model?: Exclude<LanguageModel, string>): Promise<
@@ -301,7 +305,7 @@ export class LineCaseWorkflow {
     const { proposal, decision } = this.rejections.decisionForReply(event, requestId(event));
     const file = attachmentMetadata(this.sql, proposal.sourceId);
     const guidance = {
-      clarify: '需要改選案件、補傳資料，還是結束這次歸檔？' + reasonInstruction,
+      clarify: '需要改選案件、補傳資料，還是結束這次歸檔？請直接補充。',
       reselect: file
         ? '請重新傳送附件，再選擇正確案件。新提案會請您另行批准。'
         : '請提供正確的案件編號、來源及版本。新提案會請您另行批准。',
