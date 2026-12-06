@@ -15,10 +15,10 @@ const lineReplyRequest = z.strictObject({
   replyToken: z.string().regex(/^fixture-reply-[a-z-]+$/),
   messages: z.tuple([z.strictObject({
     type: z.literal('text'), text: z.string().min(1).max(5000),
-    quickReply: z.strictObject({ items: z.tuple([z.strictObject({
+    quickReply: z.strictObject({ items: z.array(z.strictObject({
       type: z.literal('action'),
       action: z.strictObject({ type: z.literal('postback'), label: z.string().max(20), data: lineActionData }),
-    })]) }).optional(),
+    })).min(1).max(13) }).optional(),
   })]),
 });
 
@@ -32,6 +32,18 @@ async function lineReply(request: Request) {
   if (body.replyToken === 'fixture-reply-limited') return Response.json({ message: 'fixture LINE error' }, { status: 429 });
   if (body.replyToken === 'fixture-reply-ambiguous') return new Response(null, { status: 503 });
   return Response.json({}, { headers: { 'x-line-request-id': 'receipt-' + body.replyToken } });
+}
+
+const sampleLineFile = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a]);
+
+function lineFileContent(request: Request, url: URL) {
+  if (request.method !== 'GET' || request.headers.get('authorization') !== 'Bearer fixture-line-access') {
+    return new Response(null, { status: 403 });
+  }
+  const id = z.string().regex(/^\/v2\/bot\/message\/message-([a-z-]+)\/content$/).parse(url.pathname).split('/')[4];
+  console.log('TEST_LINE_FILE ' + id);
+  return id === 'message-archive-file' || id === 'message-withdrawn-file'
+    ? new Response(sampleLineFile) : new Response(null, { status: 404 });
 }
 
 let driveTokenCount = 0;
@@ -76,16 +88,29 @@ async function drive(request: Request, url: URL) {
   z.literal('id,parents').parse(url.searchParams.get('fields'));
   const boundary = z.string().regex(/^[a-f0-9-]{36}$/).parse(
     request.headers.get('content-type')?.match(/^multipart\/related; boundary=(.+)$/)?.[1]);
-  const [, header, content] = z.tuple([z.literal(''), z.string(), z.string(), z.literal('--\r\n')])
-    .parse((await request.text()).split('--' + boundary));
-  const metadata = z.strictObject({ name: z.string(), description: z.string(), mimeType: z.literal('text/plain'),
+  const wire = new Uint8Array(await request.arrayBuffer());
+  const framed = new TextDecoder('latin1').decode(wire);
+  const prefix = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`;
+  const divider = `\r\n--${boundary}\r\n`;
+  const suffix = `\r\n--${boundary}--\r\n`;
+  if (!framed.startsWith(prefix) || !framed.endsWith(suffix)) throw new Error('Invalid multipart framing');
+  const divideAt = framed.indexOf(divider, prefix.length);
+  if (divideAt < 0) throw new Error('Missing multipart media');
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
+  const metadata = z.strictObject({ name: z.string(), description: z.string(), mimeType: z.enum(['text/plain', 'application/octet-stream']),
     parents: z.tuple([z.string().regex(/^fixture-folder-[a-z]+$/)]),
-    appProperties: z.strictObject({ operationKey: z.string().regex(/^[a-f0-9]{64}$/) }),
-  }).parse(JSON.parse(header.replace(/^\r\nContent-Type: application\/json; charset=UTF-8\r\n\r\n/, '')));
-  const [, excerpt] = z.tuple([z.string(), z.string()])
-    .parse(content.match(/^\r\nContent-Type: text\/plain; charset=UTF-8\r\n\r\n([\s\S]*)\r\n$/)?.slice());
+    appProperties: z.strictObject({ operationKey: z.string().regex(/^[a-f0-9]{64}$/), sha256: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
+  }).parse(JSON.parse(utf8.decode(wire.slice(prefix.length, divideAt))));
+  const headerOffset = divideAt + divider.length;
+  const mediaHeader = `Content-Type: ${metadata.mimeType}${metadata.mimeType === 'text/plain' ? '; charset=UTF-8' : ''}\r\n\r\n`;
+  if (!framed.startsWith(mediaHeader, headerOffset)) throw new Error('Invalid multipart media header');
+  const content = wire.slice(headerOffset + mediaHeader.length, wire.length - suffix.length);
   const [folder] = metadata.parents;
-  console.log('TEST_DRIVE_UPLOAD ' + JSON.stringify({ metadata, excerpt }));
+  if (metadata.mimeType === 'application/octet-stream') {
+    console.log('TEST_DRIVE_BINARY ' + JSON.stringify({ metadata, bytes: Array.from(content) }));
+  } else {
+    console.log('TEST_DRIVE_UPLOAD ' + JSON.stringify({ metadata, excerpt: utf8.decode(content) }));
+  }
   if (folder === 'fixture-folder-ambiguous') return new Response(null, { status: 503 });
   return Response.json({ id: 'receipt-' + folder, parents: metadata.parents });
 }
@@ -101,6 +126,7 @@ export default {
     if (request.url === 'https://api.line.me/v2/bot/message/reply') return lineReply(request);
     if (request.url === 'https://oauth2.googleapis.com/token') return refreshDriveToken(request);
     const url = new URL(request.url);
+    if (url.origin === 'https://api-data.line.me') return lineFileContent(request, url);
     if (url.origin === 'https://www.googleapis.com') return drive(request, url);
     if (request.url === 'https://redirect.invalid/fixture') console.log('TEST_OPENAI_REDIRECT_FOLLOWED');
     if (request.url !== 'https://api.openai.com/v1/chat/completions' || request.method !== 'POST'

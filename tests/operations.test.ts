@@ -6,7 +6,9 @@ import test from 'node:test';
 import { script } from '../examples/synthetic.js';
 import { assess } from '../src/agent.js';
 import { DriveArchiveQueue, driveArchiveSchema } from '../src/cloudflare/drive-archive-queue.js';
-import { actorId, Rejected, request, type Archive } from '../src/domain.js';
+import { actorId, caseId, eventId, Rejected, request, type Archive } from '../src/domain.js';
+import { storeLineAttachment } from '../src/line-attachments.js';
+import { lineFileEvent } from '../src/line-events.js';
 import { nodeCaseSql } from '../src/node-case-sql.js';
 import { click, propose, setup, startWorker, turn } from './helpers.js';
 
@@ -229,6 +231,33 @@ test('Drive 送出前可採另一個仍有效的 Drive 批准，舊批准無法�
   service.approve({ ...click(second), eventId: 'drive-approve-a' }, (key, p) => queue.enqueue(key, p, 'user-a'));
   assert.equal(queue.sourceForUpload(claim, channel)?.version, second.sourceVersion);
   assert.equal(sql.transaction(() => queue.claimNext(channel)), undefined);
+});
+
+test('已批准的 LINE 附件只可在原頻道與 provider 派送', t => {
+  const { db, service, clock } = setup(t);
+  clock.now = Date.now();
+  db.exec(driveArchiveSchema);
+  const sql = nodeCaseSql(db);
+  const queue = new DriveArchiveQueue(sql);
+  const event = lineFileEvent.parse({
+    destination: 'fixture-bot', providerId: 'fixture-provider', webhookEventId: 'file-event',
+    userId: 'user-a', actorId: 'lawyer-a', timestamp: clock.now,
+    file: { messageId: 'fixture-file', name: '合成附件.pdf', size: 2 },
+  });
+  const file = storeLineAttachment(sql, event, new Uint8Array([0, 255]), clock.now);
+  assert.ok(file);
+  const selected = service.selectAttachment({ eventId: eventId.parse('choose-file-case'), actorId: event.actorId,
+    userId: event.userId, sourceId: file, caseId: caseId.parse('case-a') });
+  assert.equal(selected.kind, 'pending');
+  const channel = { destination: event.destination, providerId: event.providerId,
+    actorsByLineUserId: new Map([[event.userId, event.actorId]]) };
+  assert.throws(() => service.approve({ ...click(selected.proposal), eventId: 'wrong-medium' }, undefined, 'excerpt'), Rejected);
+  service.approve(click(selected.proposal), (key, proposal) => queue.enqueue(key, proposal, event.userId), 'file');
+  const claim = sql.transaction(() => queue.claimNext(channel));
+  assert.ok(claim);
+  assert.equal(queue.contentForUpload(claim, { ...channel, providerId: 'other-provider' }), undefined);
+  assert.equal(queue.contentForUpload(claim, { ...channel, destination: 'other-bot' }), undefined);
+  assert.equal(queue.contentForUpload(claim, channel)?.kind, 'file');
 });
 
 test('派送被擋後，只有新的有效批准事件可重新排入', async t => {

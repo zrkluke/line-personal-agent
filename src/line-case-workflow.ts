@@ -4,13 +4,20 @@ import { z } from 'zod';
 import { assess } from './agent.js';
 import type { CaseLedger } from './case-ledger.js';
 import type { CaseSql } from './case-sql.js';
-import { approval, archiveSelection, Rejected, request, type OperationKey, type Proposal, type ProposalId } from './domain.js';
-import { lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineInboxEvent, type LineTextEvent, type LinePostbackEvent } from './line-events.js';
+import { approval, archiveSelection, caseId, eventId, Rejected, request, sourceId,
+  type CaseId, type OperationKey, type Proposal, type ProposalId, type SourceId } from './domain.js';
+import { attachmentMetadata } from './line-attachments.js';
+import { lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineFileEvent,
+  type LineInboxEvent, type LineTextEvent, type LinePostbackEvent } from './line-events.js';
 import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
 
 const command = z.discriminatedUnion('kind', [
   archiveSelection.omit({ actorId: true, eventId: true, intent: true }).extend({ kind: z.literal('select') }),
-  approval.omit({ actorId: true, eventId: true }).extend({ kind: z.literal('approve'), driveExcerpt: z.literal(true).optional() }),
+  approval.omit({ actorId: true, eventId: true }).extend({
+    kind: z.literal('approve'), driveExcerpt: z.literal(true).optional(), driveFile: z.literal(true).optional(),
+  }),
+  z.object({ kind: z.literal('select-attachment'), sourceId, caseId }),
+  z.object({ kind: z.literal('attachment-next'), sourceId, after: caseId }),
 ]);
 type Command = z.infer<typeof command>;
 
@@ -44,6 +51,7 @@ export const lineCommandSchema = `
 export interface LineEventsReader {
   text(key: LineEventKey): LineTextEvent | undefined;
   postback(key: LineEventKey): LinePostbackEvent | undefined;
+  file?(key: LineEventKey): LineFileEvent | undefined;
 }
 
 export class LineCaseWorkflow {
@@ -81,9 +89,12 @@ export class LineCaseWorkflow {
   }
 
   private buttonData(data: string, kind: Command['kind']): LineButton {
+    const labels = {
+      select: '選擇此案件與來源', approve: '批准歸檔', 'select-attachment': '選擇案件', 'attachment-next': '更多案件',
+    } satisfies Record<Command['kind'], string>;
     return {
       type: 'postback' as const,
-      label: kind === 'select' ? '選擇此案件與來源' : '批准歸檔',
+      label: labels[kind],
       data,
     };
   }
@@ -103,12 +114,37 @@ export class LineCaseWorkflow {
   }
 
   private approvalAction(proposal: Proposal): Command {
+    if (attachmentMetadata(this.sql, proposal.sourceId)) {
+      return { kind: 'approve', proposalId: proposal.proposalId, revision: proposal.revision, driveFile: true };
+    }
     return { kind: 'approve', proposalId: proposal.proposalId, revision: proposal.revision,
       driveExcerpt: this.queueDriveArchive ? true : undefined };
   }
 
   private approvalButton(event: LineInboxEvent, proposal: Proposal) {
     return this.button(event, this.approvalAction(proposal));
+  }
+
+  private requireAttachment(event: LineInboxEvent, id: SourceId) {
+    const attachment = attachmentMetadata(this.sql, id);
+    if (!attachment?.available || attachment.userId !== event.userId || attachment.actorId !== event.actorId
+      || attachment.destination !== event.destination || attachment.providerId !== event.providerId
+      || attachment.expiresAt <= Date.now()) throw new Rejected('附件無法使用');
+    return attachment;
+  }
+
+  attachmentChoices(event: LineInboxEvent, id: SourceId, after: CaseId | null = null): ReplyDraft {
+    this.requireEvent(event);
+    this.requireAttachment(event, id);
+    const cases = this.cases.attachmentCases(event.actorId, after);
+    const choices = cases.slice(0, 10).map(({ caseId }) => ({
+      caseId, button: this.button(event, { kind: 'select-attachment', sourceId: id, caseId }),
+    }));
+    const cursor = choices.at(-1)?.caseId;
+    const next = cases.length > choices.length && cursor ? {
+      after: cursor, button: this.button(event, { kind: 'attachment-next', sourceId: id, after: cursor }),
+    } : undefined;
+    return { kind: 'attachment', sourceId: id, choices, next };
   }
 
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
@@ -133,10 +169,21 @@ export class LineCaseWorkflow {
     const identity = { actorId: event.actorId, eventId: event.data };
     if (action.kind === 'approve') {
       const queue = this.queueDriveArchive;
-      if (action.driveExcerpt !== (queue ? true : undefined)) throw new Rejected('批准方式已變更');
+      if ((action.driveFile && !queue) || action.driveExcerpt !== (queue && !action.driveFile ? true : undefined)) {
+        throw new Rejected('批准方式已變更');
+      }
       const operation = this.cases.approve({ ...identity, proposalId: action.proposalId, revision: action.revision },
-        queue && ((key, proposal) => queue(key, proposal, event.userId)));
+        queue && ((key, proposal) => queue(key, proposal, event.userId)), action.driveFile ? 'file' : 'excerpt');
       return { kind: 'recorded' as const, operation };
+    }
+    if (action.kind === 'attachment-next') return this.attachmentChoices(event, action.sourceId, action.after);
+    if (action.kind === 'select-attachment') {
+      if (!this.queueDriveArchive) throw new Rejected('Google Drive 歸檔尚未啟用');
+      this.requireAttachment(event, action.sourceId);
+      const selected = this.cases.selectAttachment({ ...identity, eventId: eventId.parse(identity.eventId),
+        userId: event.userId, sourceId: action.sourceId, caseId: action.caseId });
+      if (selected.kind !== 'pending') return selected;
+      return { ...selected, button: this.approvalButton(event, selected.proposal) };
     }
     const selected = this.cases.selectArchive({ ...identity, intent: 'propose-archive', requestEventId: action.requestEventId,
       revision: action.revision, caseId: action.caseId, sourceId: action.sourceId, sourceVersion: action.sourceVersion });
@@ -145,7 +192,8 @@ export class LineCaseWorkflow {
   }
 
   messageForDelivery(key: LineEventKey, kind: LineEventKind, userId: string, draft: ReplyDraft): LineReplyMessage {
-    const event = this.requireEvent(kind === 'text' ? this.inbox.text(key) : this.inbox.postback(key));
+    const event = this.requireEvent(kind === 'text' ? this.inbox.text(key)
+      : kind === 'file' ? this.inbox.file?.(key) : this.inbox.postback(key));
     if (event.userId !== userId) throw new Rejected('收件者已失效');
     switch (draft.kind) {
       case 'answer': {
@@ -162,6 +210,12 @@ export class LineCaseWorkflow {
       }
       case 'pending': {
         const p = this.cases.proposalForReply(event.actorId, draft.proposal);
+        const attachment = attachmentMetadata(this.sql, p.sourceId);
+        if (attachment) {
+          this.requireAttachment(event, p.sourceId);
+          return { text: `待批准歸檔｜將把原始 LINE 附件存入 Google Drive\n附件 ${attachment.fileName}（${attachment.byteCount} bytes）\n案件 ${p.caseId}\n目的地 ${p.destination}`,
+            button: this.buttonForReply(event, draft.button, this.approvalAction(p)) };
+        }
         const title = this.queueDriveArchive ? '待批准歸檔｜將把此版本的來源摘錄存成 Google Drive 文字檔' : '待批准歸檔';
         return { text: `${title}\n案件 ${p.caseId}，來源 ${p.sourceId} 第 ${p.sourceVersion} 版\n目的地 ${p.destination}`,
           button: this.buttonForReply(event, draft.button, this.approvalAction(p)) };
@@ -175,6 +229,28 @@ export class LineCaseWorkflow {
       }
       case 'unfinished':
         return { text: '這次未能完成處理，請重新提出請求。' };
+      case 'attachment-unavailable':
+        return { text: '無法取得附件。請重新傳送 1 MiB 以內的 LINE 檔案。' };
+      case 'attachment':
+        return this.attachmentMessage(event, draft);
     }
+  }
+
+  private attachmentMessage(event: LineInboxEvent, draft: Extract<ReplyDraft, { kind: 'attachment' }>): LineReplyMessage {
+    const { fileName } = this.requireAttachment(event, draft.sourceId);
+    if (!this.queueDriveArchive) return { text: `已接收附件 ${fileName}。Google Drive 歸檔尚未啟用。` };
+    const options = draft.choices.flatMap(({ caseId, button }) => {
+      const target = this.cases.findCases(event.actorId, caseId).find(item => item.caseId === caseId);
+      if (!target) return [];
+      return [{ name: [...target.name].slice(0, 100).join(''), caseId,
+        button: this.buttonForReply(event, button, { kind: 'select-attachment', sourceId: draft.sourceId, caseId }) }];
+    });
+    const title = `已接收附件 ${fileName}。`;
+    const buttons = options.map((option, index) => ({ ...option.button, label: `選擇案件 ${index + 1}` }));
+    if (draft.next) buttons.push(this.buttonForReply(event, draft.next.button,
+      { kind: 'attachment-next', sourceId: draft.sourceId, after: draft.next.after }));
+    const choices = options.map((option, index) => `${index + 1}. ${option.name}（${option.caseId}）`);
+    if (buttons.length === 0) return { text: title + '目前沒有可選擇的案件。' };
+    return { text: [title + '請選擇案件，再另行批准歸檔。', ...choices].join('\n'), buttons };
   }
 }

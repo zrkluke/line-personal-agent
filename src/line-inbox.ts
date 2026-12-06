@@ -1,6 +1,6 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { lineDeliverySchema } from './line-delivery-ledger.js';
-import { linePostbackEvent, lineTextEvent, type LineEventKey, type LineInboxEvent } from './line-events.js';
+import { linePostbackEvent, lineTextEvent, type LineEventKey, type LinePostbackEvent, type LineTextEvent } from './line-events.js';
 
 export class LineInbox {
   private readonly insert: StatementSync;
@@ -78,7 +78,7 @@ export class LineInbox {
     return row && linePostbackEvent.parse(row);
   }
 
-  private sameOrNew(event: LineInboxEvent) {
+  private sameOrNew(event: LineTextEvent | LinePostbackEvent) {
     const key = [event.destination, event.webhookEventId] as const;
     if ('data' in event) {
       return !this.findText.get(...key) && (this.insertPostback.run(event).changes > 0 || this.matchPostback.get(event));
@@ -86,7 +86,7 @@ export class LineInbox {
     return !this.findPostback.get(...key) && (this.insert.run(event).changes > 0 || this.match.get(event));
   }
 
-  store(events: readonly LineInboxEvent[]): 'saved' | 'conflict' {
+  store(events: readonly (LineTextEvent | LinePostbackEvent)[]): 'saved' | 'conflict' {
     if (events.length === 0) return 'saved';
 
     this.db.exec('BEGIN IMMEDIATE');

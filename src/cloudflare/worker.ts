@@ -72,7 +72,7 @@ export default {
       if (btoa(String.fromCharCode(...bytes)) !== signature || !await crypto.subtle.verify('HMAC', key, bytes, body)) {
         return respond('invalid_signature');
       }
-      const events = parseWebhookEvents(body, config);
+      const events = parseWebhookEvents(body, config, true);
       if (typeof events === 'string') return respond(events);
       if (events.length === 0) return respond('ok');
       const inbox = env.LINE_INBOX.get(env.LINE_INBOX.idFromName(config.destination));

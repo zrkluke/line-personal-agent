@@ -3,7 +3,8 @@ import { CaseLedger } from '../case-ledger.js';
 import type { CaseSql } from '../case-sql.js';
 import { operationKey, proposalId, type OperationKey, type ProposalId } from '../domain.js';
 import type { LineChannel } from '../line-case-workflow.js';
-import type { DriveArchiveOutcome } from './google-drive.js';
+import { attachmentMetadata, readAttachmentBytes } from '../line-attachments.js';
+import type { DriveArchiveOutcome, DriveUpload } from './google-drive.js';
 
 export const driveArchiveSchema = `
   CREATE TABLE IF NOT EXISTS drive_archive_jobs (
@@ -79,8 +80,14 @@ export class DriveArchiveQueue {
     const rows = this.sql.all(`
       SELECT proposalId,userId FROM drive_archive_approvals JOIN operation_approvals USING(proposalId) WHERE operationKey=?
     `, key).map(row => driveApproval.parse(row));
-    const actors = new Map(rows.map(row => [row.proposalId, channel.actorsByLineUserId.get(row.userId)]));
-    return this.cases.approvedArchive(key, proposal => actors.get(proposal.proposalId) === proposal.actorId);
+    const users = new Map(rows.map(row => [row.proposalId, row.userId]));
+    return this.cases.approvedArchive(key, proposal => {
+      const user = users.get(proposal.proposalId);
+      if (!user || channel.actorsByLineUserId.get(user) !== proposal.actorId) return false;
+      const attachment = attachmentMetadata(this.sql, proposal.sourceId);
+      return !attachment || (attachment.userId === user && attachment.destination === channel.destination
+        && attachment.providerId === channel.providerId);
+    });
   }
 
   private holdsLease(claim: Claim) {
@@ -90,6 +97,15 @@ export class DriveArchiveQueue {
 
   sourceForUpload(claim: Claim, channel: LineChannel) {
     if (this.holdsLease(claim)) return this.checkApproval(claim.operationKey, channel)?.source;
+  }
+
+  contentForUpload(claim: Claim, channel: LineChannel): DriveUpload | undefined {
+    const source = this.sourceForUpload(claim, channel);
+    if (!source) return;
+    const attachment = attachmentMetadata(this.sql, source.sourceId);
+    if (!attachment) return { kind: 'excerpt', source };
+    const bytes = readAttachmentBytes(this.sql, attachment);
+    if (bytes) return { kind: 'file', source, name: attachment.fileName, digest: attachment.digest, bytes };
   }
 
   settle(claim: Claim, outcome: DriveArchiveOutcome) {

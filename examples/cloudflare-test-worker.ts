@@ -47,6 +47,21 @@ export class LineInboxObject extends Inbox {
 
   override async fetch(request: Request) {
     const pathname = new URL(request.url).pathname;
+    if (pathname === '/test-attachment-cases' && request.method === 'POST') {
+      this.storage.sql.exec(`
+        INSERT INTO cases VALUES ('case-b','合成案件乙','fixture-folder-b'),('case-private','其他帳號專用案','fixture-folder-private');
+        INSERT INTO case_access VALUES ('fixture-actor','case-b'),('fixture-other-actor','case-private');
+      `);
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === '/test-held-work' && request.method === 'POST') {
+      const id = lineTextEvent.shape.webhookEventId.parse(await request.json());
+      const row = this.storage.sql.exec(`
+        UPDATE inbox_work SET attempts=1,attemptId=?,leaseUntil=?
+        WHERE reply IS NULL AND attempts=0 AND inboxId IN (SELECT id FROM inbox WHERE webhookEventId=?)
+      `, crypto.randomUUID(), Date.now() + 60_000, id);
+      return new Response(null, { status: row.rowsWritten === 1 ? 204 : 409 });
+    }
     if (pathname === '/test-drive-folder' && request.method === 'POST') {
       const folder = z.enum(['fixture-folder-ambiguous', 'fixture-folder-shared', 'fixture-folder-slow',
         'fixture-folder-interrupted']).parse(await request.json());
@@ -206,6 +221,12 @@ export default {
       case '/__verify-drive-folder':
         return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
           .fetch(new Request('https://line-inbox.internal/test-drive-folder', request));
+      case '/__verify-attachment-cases':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-attachment-cases', request));
+      case '/__verify-held-work':
+        return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
+          .fetch(new Request('https://line-inbox.internal/test-held-work', request));
       case '/__verify-expire-drive':
         return env.LINE_INBOX.get(env.LINE_INBOX.idFromName(env.LINE_DESTINATION))
           .fetch(new Request('https://line-inbox.internal/test-expire-drive', request));

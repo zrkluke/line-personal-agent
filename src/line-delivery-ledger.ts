@@ -21,7 +21,7 @@ export function lineDeliverySchema(work: 'line_work' | 'inbox_work') {
 
 const deliveryCandidate = z.object({
   id: z.int(), destination: z.string(), webhookEventId: z.string(), userId: z.string(),
-  kind: z.enum(['text', 'postback']), reply: z.string(),
+  kind: z.enum(['text', 'postback', 'file']), reply: z.string(),
 });
 type Candidate = z.infer<typeof deliveryCandidate>;
 

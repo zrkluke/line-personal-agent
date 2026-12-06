@@ -22,9 +22,12 @@ const unavailableCredential = { state: 'blocked', detail: '無法更新 Google O
 const unknown = { state: 'unknown', detail: '未取得可確認的 Google Drive 歸檔回執' } as const;
 
 export type DriveArchiveOutcome = z.infer<typeof archiveResult> | { state: 'blocked'; detail: string };
+export type DriveUpload =
+  | { kind: 'excerpt'; source: Source }
+  | { kind: 'file'; source: Source; name: string; digest: string; bytes: Uint8Array };
 
 type DriveArchive = (
-  key: OperationKey, destination: string, revalidate: () => Source | undefined,
+  key: OperationKey, destination: string, revalidate: () => DriveUpload | undefined,
 ) => Promise<DriveArchiveOutcome>;
 
 export function createDriveArchive(access: DriveAccess | undefined): DriveArchive | undefined {
@@ -60,21 +63,25 @@ export function createDriveArchive(access: DriveAccess | undefined): DriveArchiv
       return unavailableFolder;
     }
 
-    const source = revalidate();
-    if (!source) return { state: 'blocked', detail: '歸檔送出前的批准、權限或來源版本已失效' };
+    const payload = revalidate();
+    if (!payload) return { state: 'blocked', detail: '歸檔送出前的批准、權限或來源版本已失效' };
+    const { source } = payload;
+    const mimeType = payload.kind === 'file' ? 'application/octet-stream' : 'text/plain';
     const metadata = {
-      name: `來源摘錄-${source.sourceId}-v${source.version}.txt`,
-      description: `案件 ${source.caseId}，來源 ${source.sourceId} 第 ${source.version} 版摘錄`,
-      mimeType: 'text/plain',
+      name: payload.kind === 'file' ? payload.name : `來源摘錄-${source.sourceId}-v${source.version}.txt`,
+      description: `案件 ${source.caseId}，來源 ${source.sourceId} 第 ${source.version} 版${payload.kind === 'file' ? '原檔' : '摘錄'}`,
+      mimeType,
       parents: [destination],
-      appProperties: { operationKey: key },
+      appProperties: payload.kind === 'file' ? { operationKey: key, sha256: payload.digest } : { operationKey: key },
     };
     const boundary = crypto.randomUUID();
-    const body = [
+    const beginning = [
       '--' + boundary, 'Content-Type: application/json; charset=UTF-8', '', JSON.stringify(metadata),
-      '--' + boundary, 'Content-Type: text/plain; charset=UTF-8', '', source.excerpt,
-      '--' + boundary + '--', '',
+      '--' + boundary, `Content-Type: ${mimeType}${payload.kind === 'excerpt' ? '; charset=UTF-8' : ''}`, '', '',
     ].join('\r\n');
+    const ending = `\r\n--${boundary}--\r\n`;
+    const body = payload.kind === 'file' ? new Blob([beginning, Uint8Array.from(payload.bytes), ending])
+      : beginning + source.excerpt + ending;
 
     try {
       const response = await fetch(upload, {

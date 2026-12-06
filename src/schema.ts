@@ -1,3 +1,5 @@
+import { lineAttachmentSchema } from './line-attachments.js';
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS cases (
     caseId TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL
@@ -39,4 +41,5 @@ export const schema = `
     requestEventId TEXT PRIMARY KEY REFERENCES events, cause TEXT NOT NULL, expiresAt INTEGER NOT NULL,
     selectionEventId TEXT UNIQUE REFERENCES events
   ) STRICT;
+  ${lineAttachmentSchema}
 `;

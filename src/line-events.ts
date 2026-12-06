@@ -24,8 +24,13 @@ export const lineTextEvent = lineEvent.extend({
 export const lineActionPrefix = 'case-action:v1:';
 export const lineActionData = z.string().regex(/^case-action:v1:[0-9a-f]{32}$/);
 export const linePostbackEvent = lineEvent.extend({ data: lineActionData });
+export const lineFileName = z.string().min(1).max(255).refine(value => isStorableText(value) && !/\p{Cc}/u.test(value));
+export const lineFileEvent = lineEvent.extend({
+  file: z.strictObject({ messageId: identifier.max(128), name: lineFileName, size: z.int().nonnegative() }),
+});
+export const lineUnsendEvent = lineEvent.extend({ unsentMessageId: identifier.max(128) });
 
-export const lineInboxEvent = z.union([lineTextEvent.strict(), linePostbackEvent.strict()]);
+export const lineInboxEvent = z.union([lineTextEvent.strict(), linePostbackEvent.strict(), lineFileEvent.strict(), lineUnsendEvent.strict()]);
 export const lineReplyToken = z.string().regex(/^[!-~]+$/);
 export const receivedLineEvent = z.object({
   event: lineInboxEvent, replyToken: lineReplyToken.optional(), isRedelivery: z.boolean(),
@@ -33,9 +38,11 @@ export const receivedLineEvent = z.object({
 
 export type LineTextEvent = z.infer<typeof lineTextEvent>;
 export type LinePostbackEvent = z.infer<typeof linePostbackEvent>;
+export type LineFileEvent = z.infer<typeof lineFileEvent>;
+export type LineUnsendEvent = z.infer<typeof lineUnsendEvent>;
 export type LineInboxEvent = z.infer<typeof lineInboxEvent>;
 export type LineEventKey = { destination: string; webhookEventId: string };
-export type LineEventKind = 'text' | 'postback';
+export type LineEventKind = 'text' | 'postback' | 'file';
 
 export const maxBodyBytes = 64 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -56,22 +63,25 @@ const eventHeader = z.object({
   source: z.unknown().optional(),
   message: z.unknown().optional(),
   postback: z.unknown().optional(),
+  unsend: z.unknown().optional(),
   webhookEventId: z.unknown().optional(),
   timestamp: z.unknown().optional(),
   replyToken: z.unknown().optional(),
   deliveryContext: z.unknown().optional(),
 });
 const sourceHeader = z.object({ type: tag, userId: z.unknown().optional() });
-const messageHeader = z.object({ type: tag, id: z.unknown().optional(), text: z.unknown().optional() });
+const messageHeader = z.object({ type: tag, id: z.unknown().optional(), text: z.unknown().optional(),
+  fileName: z.unknown().optional(), fileSize: z.unknown().optional() });
 const postbackHeader = z.object({ data: z.string() });
 const redeliveryContext = z.object({ isRedelivery: z.literal(true) });
 
 export function parseEvents(body: Uint8Array, config: WebhookConfig) {
   const events = parseWebhookEvents(body, config);
-  return typeof events === 'string' ? events : events.map(({ event }) => event);
+  return typeof events === 'string' ? events : events.map(({ event }) => event)
+    .filter((event): event is LineTextEvent | LinePostbackEvent => 'text' in event || 'data' in event);
 }
 
-export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig):
+export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig, acceptFiles = false):
   z.infer<typeof receivedLineEvent>[] | 'invalid_body' | 'wrong_destination' {
   let decoded: unknown;
   try {
@@ -87,7 +97,8 @@ export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig):
   for (const raw of packet.data.events) {
     const event = eventHeader.safeParse(raw);
     if (!event.success) return 'invalid_body';
-    if (event.data.type !== 'message' && event.data.type !== 'postback') continue;
+    if (event.data.type !== 'message' && event.data.type !== 'postback'
+      && !(acceptFiles && event.data.type === 'unsend')) continue;
 
     const mode = tag.safeParse(event.data.mode);
     if (!mode.success) return 'invalid_body';
@@ -112,6 +123,14 @@ export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig):
       actorId: actor,
       timestamp: event.data.timestamp,
     };
+    if (event.data.type === 'unsend') {
+      const unsend = z.object({ messageId: identifier.max(128) }).safeParse(event.data.unsend);
+      if (!unsend.success) return 'invalid_body';
+      const normalized = lineUnsendEvent.safeParse({ ...identity, unsentMessageId: unsend.data.messageId });
+      if (!normalized.success) return 'invalid_body';
+      events.push({ event: normalized.data, isRedelivery });
+      continue;
+    }
     if (event.data.type === 'postback') {
       const postback = postbackHeader.safeParse(event.data.postback);
       if (!postback.success) return 'invalid_body';
@@ -123,6 +142,14 @@ export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig):
     }
     const message = messageHeader.safeParse(event.data.message);
     if (!message.success) return 'invalid_body';
+    if (acceptFiles && message.data.type === 'file') {
+      const normalized = lineFileEvent.safeParse({ ...identity, file: {
+        messageId: message.data.id, name: message.data.fileName, size: message.data.fileSize,
+      } });
+      if (!normalized.success) return 'invalid_body';
+      events.push({ event: normalized.data, replyToken, isRedelivery });
+      continue;
+    }
     if (message.data.type !== 'text') continue;
     const normalized = lineTextEvent.safeParse({ ...identity, messageId: message.data.id, text: message.data.text });
     if (!normalized.success) return 'invalid_body';

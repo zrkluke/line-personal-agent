@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { archiveSelection, eventId, operation, proposal, source } from './domain.js';
+import { archiveSelection, caseId, eventId, operation, proposal, source, sourceId } from './domain.js';
 import { lineActionData } from './line-events.js';
 
 const button = z.object({ type: z.literal('postback'), label: z.string(), data: lineActionData });
@@ -10,10 +10,13 @@ export const replyDraft = z.discriminatedUnion('kind', [
     archiveCandidate: archiveSelection.pick({ caseId: true, sourceId: true, sourceVersion: true }).optional(),
     button: button.optional() }),
   z.object({ kind: z.literal('answer'), source }),
+  z.object({ kind: z.literal('attachment'), sourceId, choices: z.array(z.object({ caseId, button })).max(10),
+    next: z.object({ after: caseId, button }).optional() }),
+  z.object({ kind: z.literal('attachment-unavailable') }),
   z.object({ kind: z.literal('pending'), proposal, button }),
   z.object({ kind: z.literal('recorded'), operation }),
   z.object({ kind: z.literal('unfinished') }),
 ]);
 export type ReplyDraft = z.infer<typeof replyDraft>;
 
-export type LineReplyMessage = { text: string; button?: LineButton };
+export type LineReplyMessage = { text: string; button?: LineButton; buttons?: LineButton[] };

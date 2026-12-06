@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -23,6 +23,7 @@ const deliveryState = path.join(sandbox, 'delivery-state');
 const replyApiState = path.join(sandbox, 'reply-api-state');
 const driveState = path.join(sandbox, 'drive-state');
 const revokedDriveState = path.join(sandbox, 'revoked-drive-state');
+const attachmentState = path.join(sandbox, 'attachment-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 let runtime;
@@ -36,6 +37,18 @@ function event(id, text = '本機測試 📝') {
 function postback(id, data, userId = synthetic.user) {
   return { ...event(id), type: 'postback', source: { type: 'user', userId }, message: undefined,
     postback: { data } };
+}
+
+function fileEvent(id, fileSize = 9) {
+  return { ...event(id),
+    message: { type: 'file', id: 'message-' + id, fileName: '合成附件.pdf', fileSize },
+    replyToken: 'fixture-reply-' + id,
+  };
+}
+
+function unsendFile(id, file) {
+  return { ...event(id), type: 'unsend', message: undefined, replyToken: undefined,
+    unsend: { messageId: file.message.id } };
 }
 
 function legacyText(id) {
@@ -150,6 +163,14 @@ function driveUploads() {
   return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_UPLOAD (.+)$/gm)].map(([, body]) => JSON.parse(body));
 }
 
+function driveBinaryUploads() {
+  return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_BINARY (.+)$/gm)].map(([, body]) => JSON.parse(body));
+}
+
+function lineFileReads() {
+  return [...runtime.diagnostics.matchAll(/^TEST_LINE_FILE (.+)$/gm)].map(([, file]) => file);
+}
+
 function driveFolderReads() {
   return [...runtime.diagnostics.matchAll(/^TEST_DRIVE_FOLDER (.+)$/gm)].map(([, folder]) => folder);
 }
@@ -224,7 +245,7 @@ function setDriveFolder(folder) {
 
 try {
   await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState),
-    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState)]);
+    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -269,6 +290,7 @@ const config :Workerd.Config = (
     writeFile(path.join(sandbox, 'reply-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access')),
     writeFile(path.join(sandbox, 'drive-api.capnp'), config('bundle.mjs', 'fixture-openai-key', 'fixture-line-access', 'fixture-drive-refresh')),
     writeFile(path.join(sandbox, 'drive-revoked.capnp'), config('bundle.mjs', 'fixture-openai-key', '', 'fixture-revoked-refresh')),
+    writeFile(path.join(sandbox, 'attachment-api.capnp'), config('bundle.mjs', '', 'fixture-line-access', 'fixture-drive-refresh')),
   ]);
   await start('production.capnp', prodState);
   await checkStatus(fetch(runtime.origin + '/__verify-inbox'), 404);
@@ -279,6 +301,8 @@ const config :Workerd.Config = (
   await checkStatus(fixture('delivery', { method: 'POST' }), 404);
   await checkStatus(fixture('drive-folder', { method: 'POST' }), 404);
   await checkStatus(fixture('expire-drive', { method: 'POST' }), 404);
+  await checkStatus(fixture('attachment-cases', { method: 'POST' }), 404);
+  await checkStatus(fixture('held-work', { method: 'POST' }), 404);
   await checkStatus(fixture('expire-delivery', { method: 'POST' }), 404);
   await checkStatus(fixture('expire-reply-token', { method: 'POST' }), 404);
   await checkStatus(fixture('expired-work', { method: 'POST' }), 404);
@@ -724,6 +748,103 @@ const config :Workerd.Config = (
   assert.deepEqual(driveAuthorizations(), []);
   assert.deepEqual(driveUploads(), []);
   console.log('PASS OAuth renews expired and unauthorized tokens, reuses the renewed one, and blocks uploads after refresh revocation');
+  await stop();
+
+  await start('attachment-api.capnp', attachmentState);
+  await drainDeliveries('line-api');
+  await checkStatus(fixture('attachment-cases', { method: 'POST' }), 204);
+  const originalFile = fileEvent('archive-file');
+  const fileWake = completedAlarms() + 1;
+  const heldPostback = { ...postback('held-postback', 'case-action:v1:' + '0'.repeat(32)), replyToken: undefined };
+  await checkStatus(signed(packet(heldPostback, event('wait-for-model'), originalFile, fileEvent('missing-file'),
+    fileEvent('oversized-file', 1024 * 1024 + 1))), 200);
+  await checkStatus(fixture('held-work', { method: 'POST', body: JSON.stringify('held-postback') }), 204);
+  await waitForAlarms(fileWake);
+  const stagedFile = await probe();
+  assert.equal(stagedFile.rows.find(row => row.webhookEventId === 'wait-for-model')?.completedAt, null);
+  assert.equal(stagedFile.rows.find(row => row.webhookEventId === 'held-postback')?.completedAt, null);
+  assert.deepEqual(lineFileReads(), ['message-archive-file', 'message-missing-file']);
+  assert.equal(modelRequests(), 0);
+  assert.deepEqual(stagedFile.operations, []);
+  assert.deepEqual(driveRefreshes(), []);
+  assert.deepEqual(draft(stagedFile, 'missing-file'), { kind: 'attachment-unavailable' });
+  assert.deepEqual(draft(stagedFile, 'oversized-file'), { kind: 'attachment-unavailable' });
+  const choices = lineRequests().find(request => request.replyToken === 'fixture-reply-archive-file')?.messages[0];
+  assert.match(choices?.text, /合成附件\.pdf/);
+  assert.match(choices?.text, /合成案件甲（case-a）[\s\S]*合成案件乙（case-b）/);
+  assert.doesNotMatch(choices?.text, /case-private/);
+  const choiceActions = choices?.quickReply?.items.map(item => item.action);
+  assert.equal(choiceActions?.length, 2);
+  console.log('PASS a signed LINE file is staged before blocked model work and only authorized cases are shown');
+  await stop();
+
+  await start('attachment-api.capnp', attachmentState);
+  async function attachmentAction(...events) {
+    const wake = completedAlarms() + 1;
+    await checkStatus(signed(packet(...events)), 200);
+    await waitForAlarms(wake);
+    const result = await probe();
+    for (const event of events) {
+      assert.ok(Number.isSafeInteger(result.rows.find(row => row.webhookEventId === event.webhookEventId)?.completedAt));
+    }
+    return result;
+  }
+  const chooseFileCase = choiceActions[1].data;
+  const selection = await attachmentAction(drivePostback('file-wrong-user', chooseFileCase, synthetic.otherUser),
+    drivePostback('file-choose', chooseFileCase));
+  assert.deepEqual(draft(selection, 'file-wrong-user'), { kind: 'unfinished' });
+  const selectedFile = draft(selection, 'file-choose');
+  assert.equal(selectedFile.proposal.caseId, 'case-b');
+  assert.equal(selectedFile.proposal.sourceVersion, 1);
+  assert.deepEqual(selection.operations, []);
+  assert.deepEqual(driveBinaryUploads(), []);
+  assert.deepEqual(lineFileReads(), []);
+  const approveFile = button(selectedFile, '批准歸檔');
+  const approvalText = lineRequests().find(request => request.replyToken === 'fixture-reply-file-choose')?.messages[0].text;
+  assert.match(approvalText, /原始 LINE 附件[\s\S]*合成附件\.pdf[\s\S]*case-b[\s\S]*fixture-folder-b/);
+
+  const approvedFileEvent = drivePostback('file-approve', approveFile);
+  const completedFile = await attachmentAction(approvedFileEvent, drivePostback('file-approve-again', approveFile));
+  const fileOperationKey = draft(completedFile, 'file-approve').operation.operationKey;
+  assert.deepEqual(completedFile.operations, [{ operationKey: fileOperationKey, state: 'succeeded' }]);
+  assert.deepEqual(completedFile.archiveReceipts, [{ operationKey: fileOperationKey, receipt: 'receipt-fixture-folder-b' }]);
+  const bytes = [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a];
+  assert.deepEqual(driveBinaryUploads(), [{ bytes, metadata: {
+    name: '合成附件.pdf', description: `案件 case-b，來源 ${selectedFile.proposal.sourceId} 第 1 版原檔`,
+    mimeType: 'application/octet-stream', parents: ['fixture-folder-b'],
+    appProperties: { operationKey: fileOperationKey, sha256: createHash('sha256').update(Buffer.from(bytes)).digest('hex') },
+  } }]);
+  assert.deepEqual(driveUploads(), []);
+  assert.equal(lineRequests().find(request => request.replyToken === 'fixture-reply-file-approve')?.messages[0].text, '歸檔已完成。');
+  await checkStatus(signed(packet({ ...originalFile, deliveryContext: { isRedelivery: true } },
+    { ...approvedFileEvent, deliveryContext: { isRedelivery: true } })), 200);
+  assert.deepEqual(lineFileReads(), []);
+  assert.equal(driveBinaryUploads().length, 1);
+  console.log('PASS after restart, separate approval uploads the original bytes once to the selected private folder');
+
+  const arrivesLate = fileEvent('late-file');
+  await attachmentAction(unsendFile('unsend-before', arrivesLate), arrivesLate);
+  assert.deepEqual(lineFileReads(), []);
+  await setDriveFolder('slow');
+  const withdrawnFile = fileEvent('withdrawn-file');
+  await attachmentAction(withdrawnFile);
+  assert.deepEqual(lineFileReads(), ['message-withdrawn-file']);
+  const withdrawnOptions = lineRequests().find(request => request.replyToken === 'fixture-reply-withdrawn-file')?.messages[0];
+  const withdrawnChoice = withdrawnOptions?.quickReply?.items[0].action.data;
+  const withdrawnSelected = await attachmentAction(drivePostback('withdrawn-choose', withdrawnChoice));
+  const withdrawnApproval = button(draft(withdrawnSelected, 'withdrawn-choose'), '批准歸檔');
+  const withdrawnClick = drivePostback('withdrawn-approve', withdrawnApproval);
+  const withdrawnWake = completedAlarms() + 1;
+  const beforeWithdrawal = driveFolderReads().length;
+  await checkStatus(signed(packet(withdrawnClick)), 200);
+  await waitForAlarms(beforeWithdrawal + 1, 10_000, () => driveFolderReads().length);
+  await checkStatus(signed(packet(unsendFile('unsend-during-check', withdrawnFile))), 200);
+  await waitForAlarms(withdrawnWake);
+  const withdrawn = await probe();
+  const withdrawnKey = draft(withdrawn, 'withdrawn-approve').operation.operationKey;
+  assert.ok(withdrawn.operations.some(op => op.operationKey === withdrawnKey && op.state === 'blocked'));
+  assert.equal(driveBinaryUploads().length, 1);
+  console.log('PASS LINE unsend before intake and during Drive preflight prevents file upload');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

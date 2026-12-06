@@ -16,7 +16,7 @@ npm run test:cloudflare
 npm run test:cloudflare -- C:/path/to/workerd.exe
 ```
 
-測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 只把預期的 OpenAI、LINE Reply API、Google OAuth 和 Google Drive API 請求交給本機替身，其餘出站請求一律拒絕。測試結束會清除臨時目錄。
+測試分別載入 `wrangler.jsonc` 指定的入口及本機觀察入口。它們使用合成 LINE 設定、臨時 SQLite 目錄與 localhost 連接埠。workerd 只把預期的 OpenAI、LINE Reply 與附件 API、Google OAuth 和 Google Drive API 請求交給本機替身，其餘出站請求一律拒絕。測試結束會清除臨時目錄。
 
 ## OpenAI 模型設定
 
@@ -71,6 +71,12 @@ Worker 用 `files.create` 上傳該版摘錄，成功後保存 Drive 檔案 ID�
 只有已批准的歸檔待辦需要存取 Drive 時才會換發 access token。Worker 在記憶體重用仍有效的權杖，快到期時提前更新。若資料夾查詢回 HTTP 401，Worker 最多更新權杖並重查一次。若更新遭拒，歸檔會暫停。檔案上傳仍沿用原有防重送規則。
 
 Google 對外部 OAuth 應用程式的「測試中」狀態發出效期 7 天的 Drive refresh token。到期或撤銷後，須重新取得 Google 授權並更新 Worker secret。 [Google OAuth 權杖效期](https://developers.google.com/identity/protocols/oauth2#expiration)
+
+## LINE 檔案附件本機驗證
+
+- Workers 接收已驗簽、白名單使用者私訊的 LINE 檔案。背景工作優先用訊息 ID 取得原檔，核對實際大小後把原檔與 SHA-256 暫存在 Durable Object。首版本機範圍為 1 MiB 以內的檔案，原檔暫存 15 分鐘。取得失敗時請使用者重新傳送。 [LINE 取得附件](https://developers.line.biz/en/reference/messaging-api/nojs/#get-content)
+- LINE 只顯示操作者有權使用的案件。選案後建立待批准提案，批准卡顯示原檔名、大小、案件及目的地。首次選案會固定該附件的案件；若選錯可重新傳送檔案並選案。
+- 獨立批准後，Worker 在上傳前重驗來源、批准和目的地，再將原始位元組、檔名及 SHA-256 保存至私人 Drive 資料夾。LINE 收回會清除暫存原檔，並使尚未送出的歸檔失效。驗證用含 NUL 與非 UTF-8 位元組的合成檔，覆蓋重啟、跨帳號操作、重送和收回。 [LINE 收回事件](https://developers.line.biz/en/reference/messaging-api/nojs/#unsend-event) · [Drive 多部分上傳](https://developers.google.com/workspace/drive/api/guides/manage-uploads#multipart)
 
 ## 2026-12-06 雲端部署與 LINE 實測
 

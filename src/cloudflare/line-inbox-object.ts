@@ -3,16 +3,18 @@ import type { LanguageModel } from 'ai';
 import { CaseLedger } from '../case-ledger.js';
 import type { CaseSql, SqlRow, SqlValue } from '../case-sql.js';
 import { Rejected, type OperationKey } from '../domain.js';
+import { attachmentMetadata, isLineFileUnsent, lineFileSource, recordLineFileUnsend, storeLineAttachment } from '../line-attachments.js';
 import { LineCaseWorkflow, lineCommandSchema } from '../line-case-workflow.js';
 import { LineDeliveryLedger, lineDeliverySchema } from '../line-delivery-ledger.js';
-import { lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
-  type LineEventKey, type LineInboxEvent } from '../line-events.js';
+import { lineFileEvent, lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
+  type LineEventKey, type LineFileEvent, type LineInboxEvent } from '../line-events.js';
 import { replyDraft, type ReplyDraft } from '../line-reply.js';
 import { schema } from '../schema.js';
 import { readChannel, type WorkerEnv } from './config.js';
 import { DriveArchiveQueue, driveArchiveSchema } from './drive-archive-queue.js';
 import { createDriveArchive } from './google-drive.js';
 import { createDriveAccess } from './google-oauth.js';
+import { createLineFileReader } from './line-file-content.js';
 import { createOpenAiModel } from './openai-model.js';
 import { createLineReplySender, replyCredential, type WorkerReplySender } from './line-messaging.js';
 
@@ -23,6 +25,7 @@ const firstWakeDelayMs = 2_000;
 const alarmBatchSize = 25;
 const deliveryBatchSize = 10;
 const workLeaseMs = 60_000;
+const fileWorkLeaseMs = 12_000;
 const modelWaitMs = 30_000;
 const maxModelAttempts = 3;
 class EventConflict extends Error {}
@@ -64,6 +67,7 @@ export class LineInboxObject {
   private readonly delivery: LineDeliveryLedger;
   private readonly driveQueue: DriveArchiveQueue;
   private readonly driveArchive: ReturnType<typeof createDriveArchive>;
+  private readonly fileReader: ReturnType<typeof createLineFileReader>;
   private readonly externalModel: ReturnType<typeof createOpenAiModel>;
   private readonly lineSender: WorkerReplySender | undefined;
 
@@ -71,6 +75,7 @@ export class LineInboxObject {
     this.storage = ctx.storage;
     this.externalModel = createOpenAiModel(env);
     this.lineSender = createLineReplySender(env.LINE_CHANNEL_ACCESS_TOKEN);
+    this.fileReader = createLineFileReader(env.LINE_CHANNEL_ACCESS_TOKEN);
     this.driveArchive = createDriveArchive(createDriveAccess(env));
     this.sql = {
       one: (query, ...args) => this.storage.sql.exec(query, ...args).toArray()[0],
@@ -99,7 +104,8 @@ export class LineInboxObject {
       CREATE INDEX IF NOT EXISTS inbox_work_pending ON inbox_work(inboxId) WHERE reply IS NULL;
       INSERT INTO inbox_work(inboxId)
         SELECT id FROM inbox WHERE completedAt IS NULL ON CONFLICT(inboxId) DO NOTHING;
-      CREATE VIEW IF NOT EXISTS line_delivery_queue AS
+      DROP VIEW IF EXISTS line_delivery_queue;
+      CREATE VIEW line_delivery_queue AS
         WITH rows AS (
           SELECT i.id,i.destination,i.webhookEventId,w.reply,
             CASE WHEN json_valid(i.event) THEN i.event ELSE '{}' END AS event
@@ -107,7 +113,8 @@ export class LineInboxObject {
         )
         SELECT id,destination,webhookEventId,reply,json_extract(event,'$.providerId') AS providerId,
           json_extract(event,'$.userId') AS userId,
-          CASE WHEN json_type(event,'$.data') IS NULL THEN 'text' ELSE 'postback' END AS kind
+          CASE WHEN json_type(event,'$.file') IS NOT NULL THEN 'file'
+            WHEN json_type(event,'$.data') IS NOT NULL THEN 'postback' ELSE 'text' END AS kind
         FROM rows;
     `);
     this.storage.sql.exec(lineDeliverySchema('inbox_work'));
@@ -124,11 +131,16 @@ export class LineInboxObject {
     return this.lineSender;
   }
 
-  private firstPending() {
+  private firstPending(now: number) {
     const row = this.sql.one(`
       SELECT i.id,i.destination,i.webhookEventId,i.event,w.attemptId,w.leaseUntil,w.attempts
-      FROM inbox_work w JOIN inbox i ON i.id=w.inboxId WHERE w.reply IS NULL ORDER BY w.inboxId LIMIT 1
-    `);
+      FROM inbox_work w JOIN inbox i ON i.id=w.inboxId
+      WHERE w.reply IS NULL AND (w.leaseUntil IS NULL OR w.leaseUntil<=?)
+      ORDER BY CASE WHEN json_valid(i.event) THEN
+        CASE WHEN json_type(i.event,'$.data') IS NOT NULL THEN 0
+          WHEN json_type(i.event,'$.file') IS NOT NULL THEN 1 ELSE 2 END
+        ELSE 2 END, w.inboxId LIMIT 1
+    `, now);
     return row && jobRow.parse(row);
   }
 
@@ -136,18 +148,25 @@ export class LineInboxObject {
     this.delivery.recoverExpired();
     this.driveQueue.recoverExpired();
     const current = await this.storage.getAlarm();
-    const next = this.firstPending();
-    const event = next && parseStoredEvent(next.event);
     const now = Date.now();
+    const next = this.firstPending(now);
+    const event = next && parseStoredEvent(next.event);
     const needsModel = !mode.modelReady && event && 'text' in event && next.attempts < maxModelAttempts;
     const modelDelay = needsModel && !(initialIntake && current === null);
-    const activeLease = next && next.leaseUntil !== null && next.leaseUntil > now ? next.leaseUntil : null;
-    const workTime = next ? activeLease ?? now + (modelDelay ? modelWaitMs : firstWakeDelayMs) : null;
+    const workTime = next ? now + (modelDelay ? modelWaitMs : firstWakeDelayMs) : null;
+    const workLeaseExpiry = z.int().nullable().parse(this.sql.one(
+      'SELECT MIN(leaseUntil) AS expiry FROM inbox_work WHERE reply IS NULL AND leaseUntil>?',
+      now,
+    )?.expiry);
     const deliveryTime = this.delivery.nextWake(mode.senderReady, firstWakeDelayMs);
     const archiveTime = this.driveQueue.nextWake(this.driveArchive !== undefined, firstWakeDelayMs);
     this.sql.write('DELETE FROM inbox_reply_tokens WHERE expiresAt<=?', now);
     const tokenExpiry = z.int().nullable().parse(this.sql.one('SELECT MIN(expiresAt) AS expiry FROM inbox_reply_tokens')?.expiry);
-    const times = [workTime, deliveryTime, archiveTime, tokenExpiry].filter(time => time !== null);
+    this.sql.write('UPDATE line_attachments SET payload=NULL WHERE payload IS NOT NULL AND expiresAt<=?', now);
+    const attachmentExpiry = z.int().nullable().parse(this.sql.one(
+      'SELECT MIN(expiresAt) AS expiry FROM line_attachments WHERE payload IS NOT NULL',
+    )?.expiry);
+    const times = [workTime, workLeaseExpiry, deliveryTime, archiveTime, tokenExpiry, attachmentExpiry].filter(time => time !== null);
     if (times.length === 0) {
       if (current !== null) await this.storage.deleteAlarm();
       return;
@@ -179,6 +198,13 @@ export class LineInboxObject {
               INSERT INTO inbox_reply_tokens(inboxId,token,expiresAt)
               SELECT id,?,? FROM inbox WHERE destination=? AND webhookEventId=?
             `, replyToken, expiresAt, ...key);
+          }
+          if ('unsentMessageId' in event) {
+            if (inserted.rowsWritten !== 0) {
+              recordLineFileUnsend(this.sql, event);
+              this.sql.write('UPDATE inbox SET completedAt=? WHERE destination=? AND webhookEventId=?', Date.now(), ...key);
+            }
+            continue;
           }
           this.sql.write(`
             INSERT INTO inbox_work(inboxId) SELECT id FROM inbox WHERE destination=? AND webhookEventId=?
@@ -214,9 +240,13 @@ export class LineInboxObject {
       let draft: ReplyDraft = { kind: 'unfinished' };
       try {
         if (claim.event) {
-          const result = 'data' in claim.event ? workflow.processPostback(claim)
-            : await workflow.processText(claim, claim.attempts <= maxModelAttempts ? model : undefined);
-          draft = replyDraft.parse(result);
+          const event = claim.event;
+          if (!('unsentMessageId' in event)) {
+            const result = 'file' in event ? await this.processFile(event, workflow, channel, current)
+              : 'data' in event ? workflow.processPostback(claim)
+                : await workflow.processText(claim, claim.attempts <= maxModelAttempts ? model : undefined);
+            draft = replyDraft.parse(result);
+          }
         }
       } catch (error) {
         if (error instanceof ClaimExpired) break;
@@ -238,10 +268,31 @@ export class LineInboxObject {
     await this.storage.transaction(() => this.scheduleNext(mode));
   }
 
+  private async processFile(event: LineFileEvent, workflow: LineCaseWorkflow,
+    channel: ReturnType<typeof readChannel>, current: () => void): Promise<ReplyDraft> {
+    if (event.destination !== channel.destination || event.providerId !== channel.providerId
+      || channel.actorsByLineUserId.get(event.userId) !== event.actorId) throw new Rejected('附件操作者已失效');
+    const id = lineFileSource(event);
+    if (isLineFileUnsent(this.sql, event)) return { kind: 'attachment-unavailable' };
+    const stored = attachmentMetadata(this.sql, id);
+    if (stored) {
+      if (stored.fileName !== event.file.name || stored.byteCount !== event.file.size || !stored.available
+        || stored.expiresAt <= Date.now()) return { kind: 'attachment-unavailable' };
+      return workflow.attachmentChoices(event, id);
+    }
+    const bytes = await this.fileReader?.(event.file);
+    current();
+    if (!bytes || isLineFileUnsent(this.sql, event) || !storeLineAttachment(this.sql, event, bytes, Date.now())) {
+      return { kind: 'attachment-unavailable' };
+    }
+    return workflow.attachmentChoices(event, id);
+  }
+
   private workflow(channel: ReturnType<typeof readChannel>, guard?: () => void) {
     return new LineCaseWorkflow(this.sql, {
       text: key => this.readEvent(key, lineTextEvent),
       postback: key => this.readEvent(key, linePostbackEvent),
+      file: key => this.readEvent(key, lineFileEvent),
     }, new CaseLedger(this.sql, Date.now, guard), channel, guard,
     this.driveArchive ? (key, proposal, userId) => this.driveQueue.enqueue(key, proposal, userId) : undefined);
   }
@@ -255,7 +306,7 @@ export class LineInboxObject {
       return work;
     });
     if (!claim) return false;
-    const outcome = await archive(claim.operationKey, claim.destination, () => this.driveQueue.sourceForUpload(claim, channel));
+    const outcome = await archive(claim.operationKey, claim.destination, () => this.driveQueue.contentForUpload(claim, channel));
     await this.storage.transaction(async () => {
       this.driveQueue.settle(claim, outcome);
       await this.scheduleNext(mode);
@@ -291,13 +342,13 @@ export class LineInboxObject {
 
   private claim(mode: WakeMode): Promise<Claim | undefined> {
     return this.storage.transaction(async () => {
-      const job = this.firstPending();
       const now = Date.now();
-      if (!job || (job.leaseUntil !== null && job.leaseUntil > now)) return;
+      const job = this.firstPending(now);
+      if (!job) return;
       const event = parseStoredEvent(job.event);
       if (!mode.modelReady && event && 'text' in event && job.attempts < maxModelAttempts) return;
       const attemptId = crypto.randomUUID();
-      const leaseUntil = now + workLeaseMs;
+      const leaseUntil = now + (event && 'file' in event ? fileWorkLeaseMs : workLeaseMs);
       this.sql.write('UPDATE inbox_work SET attemptId=?, leaseUntil=?, attempts=attempts+1 WHERE inboxId=?',
         attemptId, leaseUntil, job.id);
       await this.scheduleNext(mode);

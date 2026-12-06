@@ -19,7 +19,8 @@ export function createLineReplySender(secret: string | undefined): WorkerReplySe
 
   return async ({ message, reply, signal }) => {
     if (!reply || reply.expiresAt <= Date.now() || message.text.length > maxTextLength) return { kind: 'failed' };
-    const quickReply = message.button ? { items: [{ type: 'action', action: message.button }] } : undefined;
+    const buttons = message.buttons ?? (message.button && [message.button]);
+    const quickReply = buttons?.length ? { items: buttons.map(action => ({ type: 'action', action })) } : undefined;
     const response = await fetch(endpoint, {
       method: 'POST', signal, redirect: 'manual',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key.data}` },

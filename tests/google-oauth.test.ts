@@ -85,7 +85,7 @@ test('上傳被拒時保留暫停結果，更新權杖也不重送該次寫入',
   const access = createDriveAccess(offline);
   const archive = createDriveArchive(access);
   assert.ok(archive);
-  assert.deepEqual(await archive(operationKey.parse('test-op'), 'folder-a', () => payload),
+  assert.deepEqual(await archive(operationKey.parse('test-op'), 'folder-a', () => ({ kind: 'excerpt', source: payload })),
     { state: 'blocked', detail: 'Google Drive 拒絕建立檔案' });
   assert.equal(requests.mock.callCount(), 3);
   assert.equal(await access?.get(), 'fresh-token');

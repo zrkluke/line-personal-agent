@@ -7,6 +7,7 @@ import {
   type Source, type SourceId,
 } from './domain.js';
 import type { CaseSql } from './case-sql.js';
+import { attachmentMetadata } from './line-attachments.js';
 
 const lifetime = 15 * 60 * 1000;
 const requestBinding = z.tuple([z.literal('request'), actorId, z.string()]);
@@ -159,6 +160,7 @@ export class CaseLedger {
   readSource(input: Request, id: SourceId): Source {
     return this.transaction(() => {
       this.bindRequest(input);
+      if (attachmentMetadata(this.sql, id)) throw new Rejected('附件原檔不可供模型讀取');
       const observed = Object.freeze(this.lookupSource(input.actorId, id));
       this.#reads.set(observed, { ...input });
       return observed;
@@ -198,7 +200,9 @@ export class CaseLedger {
   private validateSnapshot(p: Proposal) {
     const current = this.validateAccess(p);
     const target = this.sql.one('SELECT 1 FROM cases WHERE caseId=? AND destination=?', p.caseId, p.destination);
-    if (!target || current.version !== p.sourceVersion || p.expiresAt <= this.now()) {
+    const attachment = attachmentMetadata(this.sql, p.sourceId);
+    if (!target || current.version !== p.sourceVersion || p.expiresAt <= this.now()
+      || (attachment && (!attachment.available || attachment.expiresAt <= this.now() || p.sourceVersion !== 1))) {
       throw new Rejected('提案已過期，或來源、目的地已變更');
     }
     return current;
@@ -248,7 +252,7 @@ export class CaseLedger {
     if (!visible) throw new Rejected('目標案件無法使用');
   }
 
-  private insertProposal(input: Request, current: Source, reason: string) {
+  private insertProposal(input: Pick<Request, 'eventId' | 'actorId'>, current: Source, reason: string) {
     const target = this.sql.one('SELECT destination FROM cases WHERE caseId=?', current.caseId);
     const destination = z.object({ destination: z.string().min(1).max(128) }).parse(target).destination;
     const snapshot = proposal.parse({
@@ -261,6 +265,30 @@ export class CaseLedger {
     `, snapshot.proposalId, input.eventId, input.actorId, current.caseId, current.sourceId, current.version,
       snapshot.revision, destination, reason, snapshot.expiresAt);
     return snapshot;
+  }
+
+  attachmentCases(actor: ActorId, after: CaseId | null) {
+    return this.sql.all(`
+      SELECT c.caseId,c.name FROM cases c JOIN case_access a USING(caseId)
+      WHERE a.actorId=? AND (? IS NULL OR c.caseId>?) ORDER BY c.caseId LIMIT 11
+    `, actor, after, after).map(row => caseSummary.parse(row));
+  }
+
+  selectAttachment(input: { eventId: EventId; actorId: ActorId; userId: string; sourceId: SourceId; caseId: CaseId }) {
+    return this.transaction(() => {
+      this.bindEvent(input.eventId, ['select-attachment', input.actorId, input.userId, input.sourceId, input.caseId]);
+      const previous = this.proposalResult(input);
+      if (previous) return previous;
+      const attachment = attachmentMetadata(this.sql, input.sourceId);
+      if (!attachment?.available || attachment.expiresAt <= this.now() || attachment.actorId !== input.actorId
+        || attachment.userId !== input.userId) throw new Rejected('附件無法使用');
+      this.requireCaseAccess(input.actorId, input.caseId);
+      if (this.sql.one('SELECT 1 FROM sources WHERE sourceId=?', input.sourceId)) throw new Rejected('附件已選案');
+      const current = source.parse({ ...input, version: 1, excerpt: `LINE 附件 ${attachment.fileName}` });
+      this.sql.write('INSERT INTO sources VALUES (?,?,?,?,1)', current.sourceId, current.caseId, current.version, current.excerpt);
+      this.sql.write('INSERT INTO source_access VALUES (?,?)', input.actorId, current.sourceId);
+      return { kind: 'pending', proposal: this.insertProposal(input, current, '操作者已為原始 LINE 附件選案。') } as const;
+    });
   }
 
   selectArchive(selection: z.input<typeof archiveSelection>) {
@@ -289,7 +317,7 @@ export class CaseLedger {
       try {
         const row = this.sql.one('SELECT binding FROM events WHERE eventId=?', root.eventId);
         if (!ask || typeof row?.binding !== 'string') throw new Rejected('無法回應此補問');
-        const [, owner, prompt] = requestBinding.parse(JSON.parse(row.binding));
+        const [, owner] = requestBinding.parse(JSON.parse(row.binding));
         if (owner !== input.actorId) throw new Rejected('無法回應此補問');
         if (ask.selectionEventId) throw new Rejected('補問已有選擇');
         if (ask.expiresAt <= this.now()) throw new Rejected('補問已過期，請送出新請求');
@@ -303,7 +331,7 @@ export class CaseLedger {
           throw new Rejected('案件或來源版本不符');
         }
         this.sql.write('UPDATE clarifications SET selectionEventId=? WHERE requestEventId=?', input.eventId, root.eventId);
-        const saved = this.insertProposal({ ...root, prompt }, current, '操作者已選擇此案件與來源版本，要求提出歸檔建議。');
+        const saved = this.insertProposal(root, current, '操作者已選擇此案件與來源版本，要求提出歸檔建議。');
         return { kind: 'pending', proposal: saved } as const;
       } catch (error) {
         if (!(error instanceof Rejected)) throw error;
@@ -342,7 +370,8 @@ export class CaseLedger {
     return this.status(key);
   }
 
-  approve(click: z.input<typeof approval>, queue?: (key: OperationKey, proposal: ProposalId) => void): Operation {
+  approve(click: z.input<typeof approval>, queue?: (key: OperationKey, proposal: ProposalId) => void,
+    media?: 'file' | 'excerpt'): Operation {
     const input = approval.parse(click);
     const outcome = this.transaction(() => {
       const event = this.bindEvent(input.eventId, ['approve', input.actorId, input.proposalId, input.revision]);
@@ -350,6 +379,9 @@ export class CaseLedger {
       try {
         const p = this.loadProposal(input.proposalId);
         if (p.actorId !== input.actorId || p.revision !== input.revision) throw new Rejected('無法確認此提案');
+        if (media && media !== (attachmentMetadata(this.sql, p.sourceId) ? 'file' : 'excerpt')) {
+          throw new Rejected('歸檔內容與批准不符');
+        }
         if (event.acceptedKey) {
           this.validateAccess(p);
           return this.status(event.acceptedKey);
