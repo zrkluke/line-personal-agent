@@ -8,7 +8,7 @@ export type { LineChannel } from './line-case-workflow.js';
 
 export class LineCaseActions extends LineCaseWorkflow {
   constructor(db: DatabaseSync, channel: LineChannel, now = Date.now, assertCurrent?: () => void) {
-    super(nodeCaseSql(db), new LineInbox(db), new CaseService(db, now, assertCurrent), channel, assertCurrent);
+    super(nodeCaseSql(db), new LineInbox(db), new CaseService(db, now, assertCurrent), channel, assertCurrent, undefined, now);
     db.exec(lineCommandSchema);
   }
 }

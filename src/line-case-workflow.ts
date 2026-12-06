@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { LanguageModel } from 'ai';
 import { z } from 'zod';
-import { assess } from './agent.js';
+import { assess, assessRejection } from './agent.js';
 import type { CaseLedger } from './case-ledger.js';
 import type { CaseSql } from './case-sql.js';
 import { approval, archiveSelection, caseId, eventId, Rejected, request, sourceId,
@@ -10,12 +10,14 @@ import { attachmentMetadata } from './line-attachments.js';
 import { lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineFileEvent,
   type LineInboxEvent, type LineTextEvent, type LinePostbackEvent } from './line-events.js';
 import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
+import { LineRejections, rejectionReason, rejectionReasonPrefix } from './line-rejections.js';
 
 const command = z.discriminatedUnion('kind', [
   archiveSelection.omit({ actorId: true, eventId: true, intent: true }).extend({ kind: z.literal('select') }),
   approval.omit({ actorId: true, eventId: true }).extend({
     kind: z.literal('approve'), driveExcerpt: z.literal(true).optional(), driveFile: z.literal(true).optional(),
   }),
+  approval.omit({ actorId: true, eventId: true }).extend({ kind: z.literal('reject') }),
   z.object({ kind: z.literal('select-attachment'), sourceId, caseId }),
   z.object({ kind: z.literal('attachment-next'), sourceId, after: caseId }),
 ]);
@@ -27,8 +29,8 @@ export type LineChannel = {
   actorsByLineUserId: ReadonlyMap<string, string>;
 };
 
-function requestId(key: LineEventKey): string {
-  return 'line-request:' + createHash('sha256').update(JSON.stringify([key.destination, key.webhookEventId])).digest('hex');
+function requestId(key: LineEventKey) {
+  return eventId.parse('line-request:' + createHash('sha256').update(JSON.stringify([key.destination, key.webhookEventId])).digest('hex'));
 }
 
 const operationText = {
@@ -38,6 +40,14 @@ const operationText = {
   succeeded: '歸檔已完成。',
   failed: '歸檔未完成。',
   unknown: '歸檔結果待核對。',
+};
+
+const reasonInstruction = '請回覆「拒絕原因：」並接著輸入原因。';
+const reasonInputText = {
+  busy: '目前還有一張已拒絕的提案待填原因。請先回覆該提案的拒絕原因，再回來拒絕這張。',
+  'no-pending': '目前沒有待填原因的提案。請先在要拒絕的案件卡按「拒絕」。',
+  invalid: '請輸入 1 到 1000 字的拒絕原因。' + reasonInstruction,
+  processing: '上一則拒絕原因還在處理。請等候回覆後再補充。',
 };
 
 export const lineCommandSchema = `
@@ -56,11 +66,14 @@ export interface LineEventsReader {
 
 export class LineCaseWorkflow {
   private readonly channel: LineChannel;
+  private readonly rejections: LineRejections;
 
   constructor(private readonly sql: CaseSql, readonly inbox: LineEventsReader, private readonly cases: CaseLedger,
     channel: LineChannel, private readonly assertCurrent?: () => void,
-    private readonly queueDriveArchive?: (key: OperationKey, proposal: ProposalId, userId: string) => void) {
+    private readonly queueDriveArchive?: (key: OperationKey, proposal: ProposalId, userId: string) => void,
+    now = Date.now) {
     this.channel = { ...channel, actorsByLineUserId: new Map(channel.actorsByLineUserId) };
+    this.rejections = new LineRejections(sql, cases, now, assertCurrent);
   }
 
   private requireEvent<T extends LineInboxEvent>(event: T | undefined): T {
@@ -90,7 +103,8 @@ export class LineCaseWorkflow {
 
   private buttonData(data: string, kind: Command['kind']): LineButton {
     const labels = {
-      select: '選擇此案件與來源', approve: '批准歸檔', 'select-attachment': '選擇案件', 'attachment-next': '更多案件',
+      select: '選擇此案件與來源', approve: '批准歸檔', reject: '拒絕',
+      'select-attachment': '選擇案件', 'attachment-next': '更多案件',
     } satisfies Record<Command['kind'], string>;
     return {
       type: 'postback' as const,
@@ -121,8 +135,21 @@ export class LineCaseWorkflow {
       driveExcerpt: this.queueDriveArchive ? true : undefined };
   }
 
-  private approvalButton(event: LineInboxEvent, proposal: Proposal) {
-    return this.button(event, this.approvalAction(proposal));
+  private rejectionAction(proposal: Proposal) {
+    return { kind: 'reject' as const, proposalId: proposal.proposalId, revision: proposal.revision };
+  }
+
+  private proposalButtons(event: LineInboxEvent, proposal: Proposal) {
+    return {
+      button: this.button(event, this.approvalAction(proposal)),
+      rejectButton: this.button(event, this.rejectionAction(proposal)),
+    };
+  }
+
+  private buttonsForDelivery(event: LineInboxEvent, proposal: Proposal, draft: Extract<ReplyDraft, { kind: 'pending' }>) {
+    const button = this.buttonForReply(event, draft.button, this.approvalAction(proposal));
+    if (!draft.rejectButton) return { button };
+    return { button, buttons: [button, this.buttonForReply(event, draft.rejectButton, this.rejectionAction(proposal))] };
   }
 
   private requireAttachment(event: LineInboxEvent, id: SourceId) {
@@ -133,7 +160,7 @@ export class LineCaseWorkflow {
     return attachment;
   }
 
-  attachmentChoices(event: LineInboxEvent, id: SourceId, after: CaseId | null = null): ReplyDraft {
+  attachmentChoices(event: LineInboxEvent, id: SourceId, after: CaseId | null = null): Extract<ReplyDraft, { kind: 'attachment' }> {
     this.requireEvent(event);
     this.requireAttachment(event, id);
     const cases = this.cases.attachmentCases(event.actorId, after);
@@ -150,11 +177,28 @@ export class LineCaseWorkflow {
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
     const event = this.requireEvent(this.inbox.text(key));
     const input = { actorId: event.actorId, eventId: requestId(event), prompt: event.text };
+    if (rejectionReasonPrefix.test(event.text.trim())) return this.processRejectionReason(event, model);
     const result = model === undefined ? this.restoreText(input) : await assess(this.cases, input, model);
-    if (result.kind === 'pending') return { ...result, button: this.approvalButton(event, result.proposal) };
+    if (result.kind === 'pending') return { ...result, ...this.proposalButtons(event, result.proposal) };
     if (result.kind !== 'ask' || !result.archiveCandidate) return result;
     return { ...result, button: this.button(event, { kind: 'select', requestEventId: result.requestEventId,
       revision: result.revision, ...result.archiveCandidate }) };
+  }
+
+  private async processRejectionReason(event: LineTextEvent, model?: Exclude<LanguageModel, string>): Promise<
+    Extract<ReplyDraft, { kind: 'rejection-guidance' | 'rejection-input' }>
+  > {
+    const reason = rejectionReason.safeParse(event.text.trim().replace(rejectionReasonPrefix, '').trim());
+    if (!reason.success) return { kind: 'rejection-input', issue: 'invalid' };
+    const key = requestId(event);
+    const saved = this.rejections.recordReason(event, key, reason.data);
+    if (!saved) return { kind: 'rejection-input', issue: 'no-pending' };
+    if (saved.kind === 'processing') return { kind: 'rejection-input', issue: 'processing' };
+    if (!saved.decision) {
+      const decision = model ? await assessRejection(model, saved.reasons) : 'clarify';
+      this.rejections.saveDecision(event, key, decision);
+    }
+    return { kind: 'rejection-guidance' };
   }
 
   private restoreText(input: z.input<typeof request>) {
@@ -167,6 +211,11 @@ export class LineCaseWorkflow {
     const event = this.requireEvent(this.inbox.postback(key));
     const action = this.loadCommand(event, event.data);
     const identity = { actorId: event.actorId, eventId: event.data };
+    if (action.kind === 'reject') {
+      return this.rejections.start(event, action) === 'busy'
+        ? { kind: 'rejection-input' as const, issue: 'busy' as const }
+        : { kind: 'rejection-prompt' as const, proposalId: action.proposalId };
+    }
     if (action.kind === 'approve') {
       const queue = this.queueDriveArchive;
       if ((action.driveFile && !queue) || action.driveExcerpt !== (queue && !action.driveFile ? true : undefined)) {
@@ -183,12 +232,12 @@ export class LineCaseWorkflow {
       const selected = this.cases.selectAttachment({ ...identity, eventId: eventId.parse(identity.eventId),
         userId: event.userId, sourceId: action.sourceId, caseId: action.caseId });
       if (selected.kind !== 'pending') return selected;
-      return { ...selected, button: this.approvalButton(event, selected.proposal) };
+      return { ...selected, ...this.proposalButtons(event, selected.proposal) };
     }
     const selected = this.cases.selectArchive({ ...identity, intent: 'propose-archive', requestEventId: action.requestEventId,
       revision: action.revision, caseId: action.caseId, sourceId: action.sourceId, sourceVersion: action.sourceVersion });
     if (selected.kind !== 'pending') return selected;
-    return { ...selected, button: this.approvalButton(event, selected.proposal) };
+    return { ...selected, ...this.proposalButtons(event, selected.proposal) };
   }
 
   messageForDelivery(key: LineEventKey, kind: LineEventKind, userId: string, draft: ReplyDraft): LineReplyMessage {
@@ -214,12 +263,24 @@ export class LineCaseWorkflow {
         if (attachment) {
           this.requireAttachment(event, p.sourceId);
           return { text: `待批准歸檔｜將把原始 LINE 附件存入 Google Drive\n附件 ${attachment.fileName}（${attachment.byteCount} bytes）\n案件 ${p.caseId}\n目的地 ${p.destination}`,
-            button: this.buttonForReply(event, draft.button, this.approvalAction(p)) };
+            ...this.buttonsForDelivery(event, p, draft) };
         }
         const title = this.queueDriveArchive ? '待批准歸檔｜將把此版本的來源摘錄存成 Google Drive 文字檔' : '待批准歸檔';
         return { text: `${title}\n案件 ${p.caseId}，來源 ${p.sourceId} 第 ${p.sourceVersion} 版\n目的地 ${p.destination}`,
-          button: this.buttonForReply(event, draft.button, this.approvalAction(p)) };
+          ...this.buttonsForDelivery(event, p, draft) };
       }
+      case 'rejection-prompt': {
+        if (!('data' in event)) throw new Rejected('拒絕按鈕已失效');
+        const action = this.loadCommand(event, event.data);
+        if (action.kind !== 'reject' || action.proposalId !== draft.proposalId) throw new Rejected('拒絕按鈕已失效');
+        const awaiting = this.rejections.shouldPrompt(event, draft.proposalId);
+        return { text: awaiting ? '已拒絕這張歸檔提案。' + reasonInstruction : '這張歸檔提案已拒絕，原因已記錄。' };
+      }
+      case 'rejection-guidance':
+        if (!('text' in event)) throw new Rejected('拒絕原因回覆已失效');
+        return { text: this.rejectionGuidance(event) };
+      case 'rejection-input':
+        return { text: reasonInputText[draft.issue] };
       case 'recorded': {
         const current = this.cases.operationForReply(event.actorId, draft.operation.operationKey);
         if (this.queueDriveArchive && (current.state === 'prepared' || current.state === 'dispatching')) {
@@ -234,6 +295,22 @@ export class LineCaseWorkflow {
       case 'attachment':
         return this.attachmentMessage(event, draft);
     }
+  }
+
+  private rejectionGuidance(event: LineTextEvent) {
+    const { proposal, decision } = this.rejections.decisionForReply(event, requestId(event));
+    const file = attachmentMetadata(this.sql, proposal.sourceId);
+    const guidance = {
+      clarify: '需要改選案件、補傳資料，還是結束這次歸檔？' + reasonInstruction,
+      reselect: file
+        ? '請重新傳送附件，再選擇正確案件。新提案會請您另行批准。'
+        : '請提供正確的案件編號、來源及版本。新提案會請您另行批准。',
+      replace: file
+        ? '請傳送完整或更新後的附件，再選案並批准新的提案。'
+        : '請提供完整或更新後的來源 ID 及版本，再確認新提案。',
+      close: '這次歸檔已結束。',
+    };
+    return '已記錄拒絕原因。' + guidance[decision];
   }
 
   private attachmentMessage(event: LineInboxEvent, draft: Extract<ReplyDraft, { kind: 'attachment' }>): LineReplyMessage {

@@ -37,6 +37,18 @@ export const schema = `
     proposalId TEXT PRIMARY KEY REFERENCES proposals, operationKey TEXT NOT NULL REFERENCES operations
   ) STRICT;
   CREATE INDEX IF NOT EXISTS approvals_for_operation ON operation_approvals(operationKey);
+  CREATE TABLE IF NOT EXISTS proposal_rejections (
+    proposalId TEXT PRIMARY KEY REFERENCES proposals,
+    destination TEXT NOT NULL, providerId TEXT NOT NULL, userId TEXT NOT NULL,
+    rejectedAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS rejection_reason_scope ON proposal_rejections(destination,providerId,userId,expiresAt);
+  CREATE TABLE IF NOT EXISTS proposal_rejection_reasons (
+    eventId TEXT PRIMARY KEY, proposalId TEXT NOT NULL REFERENCES proposal_rejections,
+    reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 1000), decision TEXT
+      CHECK(decision IN ('clarify','reselect','replace','close'))
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS reasons_for_proposal ON proposal_rejection_reasons(proposalId);
   CREATE TABLE IF NOT EXISTS clarifications (
     requestEventId TEXT PRIMARY KEY REFERENCES events, cause TEXT NOT NULL, expiresAt INTEGER NOT NULL,
     selectionEventId TEXT UNIQUE REFERENCES events

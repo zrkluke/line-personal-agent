@@ -24,6 +24,8 @@ export const proposal = z.object({
 });
 export type Proposal = z.infer<typeof proposal>;
 export const approval = z.strictObject({ actorId, eventId, proposalId, revision: version });
+export const rejectionDecision = z.enum(['clarify', 'reselect', 'replace', 'close']);
+export type RejectionDecision = z.infer<typeof rejectionDecision>;
 export const request = z.strictObject({ actorId, eventId, prompt: z.string().min(1).max(2000) });
 export type Request = z.infer<typeof request>;
 export const archiveSelection = z.strictObject({

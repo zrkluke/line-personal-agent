@@ -75,6 +75,7 @@ export class CaseLedger {
       this.validateAccess(snapshot);
       return { kind: 'recorded', operation: this.status(operationKey.parse(row.operationKey)) } as const;
     }
+    this.requireNotRejected(snapshot.proposalId);
     this.validateSnapshot(snapshot);
     return { kind: 'pending', proposal: snapshot } as const;
   }
@@ -349,12 +350,24 @@ export class CaseLedger {
     return proposal.parse(row);
   }
 
+  private requireNotRejected(id: ProposalId) {
+    if (this.sql.one('SELECT 1 FROM proposal_rejections WHERE proposalId=?', id)) throw new Rejected('歸檔提案已拒絕');
+  }
+
+  rejectedProposalForReply(actor: ActorId, id: ProposalId): Proposal {
+    const current = this.loadProposal(id);
+    if (current.actorId !== actor) throw new Rejected('無法回覆此提案');
+    this.sourceForReply(actor, { sourceId: current.sourceId, caseId: current.caseId, version: current.sourceVersion });
+    return current;
+  }
+
   proposalForReply(actor: ActorId, observed: Pick<Proposal, 'proposalId' | 'revision'>): Proposal {
     const current = this.loadProposal(observed.proposalId);
     if (current.actorId !== actor || current.revision !== observed.revision
       || this.sql.one('SELECT 1 FROM operation_approvals WHERE proposalId=?', current.proposalId)) {
       throw new Rejected('提案已失效');
     }
+    this.requireNotRejected(current.proposalId);
     this.validateSnapshot(current);
     return current;
   }
@@ -379,6 +392,7 @@ export class CaseLedger {
       try {
         const p = this.loadProposal(input.proposalId);
         if (p.actorId !== input.actorId || p.revision !== input.revision) throw new Rejected('無法確認此提案');
+        this.requireNotRejected(p.proposalId);
         if (media && media !== (attachmentMetadata(this.sql, p.sourceId) ? 'file' : 'excerpt')) {
           throw new Rejected('歸檔內容與批准不符');
         }

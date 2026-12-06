@@ -78,6 +78,11 @@ Google 對外部 OAuth 應用程式的「測試中」狀態發出效期 7 天的
 - LINE 只顯示操作者有權使用的案件。選案後建立待批准提案，批准卡顯示原檔名、大小、案件及目的地。首次選案會固定該附件的案件；若選錯可重新傳送檔案並選案。
 - 獨立批准後，Worker 在上傳前重驗來源、批准和目的地，再將原始位元組、檔名及 SHA-256 保存至私人 Drive 資料夾。LINE 收回會清除暫存原檔，並使尚未送出的歸檔失效。驗證用含 NUL 與非 UTF-8 位元組的合成檔，覆蓋重啟、跨帳號操作、重送和收回。 [LINE 收回事件](https://developers.line.biz/en/reference/messaging-api/nojs/#unsend-event) · [Drive 多部分上傳](https://developers.google.com/workspace/drive/api/guides/manage-uploads#multipart)
 
+## 拒絕歸檔提案
+
+- 在待批准卡按「拒絕」後，原批准按鈕立即失效。請在 15 分鐘內回覆，例如「拒絕原因：選錯案件了」。同一 LINE 帳號一次處理一張待填原因的提案。
+- Worker 先保存原因，再請 Agent 判斷下一步。若原因不清楚，Agent 會補問。補充時沿用「拒絕原因：」開頭。Agent 可以引導重新選案、補傳資料或結束歸檔。若重新提出歸檔，須另行批准新提案。
+
 ## 2026-12-06 雲端部署與 LINE 實測
 
 - 以提交 `ff9e626` 部署測試 Worker 到 Cloudflare Workers Free，使用 SQLite Durable Object。測試 Worker 啟用 `workers.dev`，預覽網址維持關閉。LINE 與 OpenAI 憑證由 Worker Secrets 注入。

@@ -9,6 +9,7 @@ import { LineDeliveryLedger, lineDeliverySchema } from '../line-delivery-ledger.
 import { lineFileEvent, lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
   type LineEventKey, type LineFileEvent, type LineInboxEvent } from '../line-events.js';
 import { replyDraft, type ReplyDraft } from '../line-reply.js';
+import { rejectionReasonPrefix } from '../line-rejections.js';
 import { schema } from '../schema.js';
 import { readChannel, type WorkerEnv } from './config.js';
 import { DriveArchiveQueue, driveArchiveSchema } from './drive-archive-queue.js';
@@ -46,6 +47,11 @@ function parseStoredEvent(payload: string) {
     if (!(error instanceof SyntaxError)) throw error;
     return undefined;
   }
+}
+
+function waitsForModel(mode: WakeMode, event: LineInboxEvent | undefined, attempts: number) {
+  return !mode.modelReady && event && 'text' in event && !rejectionReasonPrefix.test(event.text.trim())
+    && attempts < maxModelAttempts;
 }
 
 type Storage = {
@@ -151,7 +157,7 @@ export class LineInboxObject {
     const now = Date.now();
     const next = this.firstPending(now);
     const event = next && parseStoredEvent(next.event);
-    const needsModel = !mode.modelReady && event && 'text' in event && next.attempts < maxModelAttempts;
+    const needsModel = next && waitsForModel(mode, event, next.attempts);
     const modelDelay = needsModel && !(initialIntake && current === null);
     const workTime = next ? now + (modelDelay ? modelWaitMs : firstWakeDelayMs) : null;
     const workLeaseExpiry = z.int().nullable().parse(this.sql.one(
@@ -346,7 +352,7 @@ export class LineInboxObject {
       const job = this.firstPending(now);
       if (!job) return;
       const event = parseStoredEvent(job.event);
-      if (!mode.modelReady && event && 'text' in event && job.attempts < maxModelAttempts) return;
+      if (waitsForModel(mode, event, job.attempts)) return;
       const attemptId = crypto.randomUUID();
       const leaseUntil = now + (event && 'file' in event ? fileWorkLeaseMs : workLeaseMs);
       this.sql.write('UPDATE inbox_work SET attemptId=?, leaseUntil=?, attempts=attempts+1 WHERE inboxId=?',

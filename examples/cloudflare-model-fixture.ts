@@ -42,7 +42,7 @@ function lineFileContent(request: Request, url: URL) {
   }
   const id = z.string().regex(/^\/v2\/bot\/message\/message-([a-z-]+)\/content$/).parse(url.pathname).split('/')[4];
   console.log('TEST_LINE_FILE ' + id);
-  return id === 'message-archive-file' || id === 'message-withdrawn-file'
+  return ['message-archive-file', 'message-withdrawn-file', 'message-rejected-file', 'message-corrected-file'].includes(id ?? '')
     ? new Response(sampleLineFile) : new Response(null, { status: 404 });
 }
 
@@ -141,6 +141,13 @@ export default {
       if (!tools.some(tool => tool.function.name === name)) throw new Error('Expected model tool missing');
       return toolReply(name, args);
     };
+    if (tools.some(tool => tool.function.name === 'guideRejection')) {
+      if (tools.length !== 1) throw new Error('Rejection guidance must only have the guidance tool');
+      const { reasons } = z.strictObject({ reasons: z.array(z.string()).min(1).max(3) }).parse(JSON.parse(text));
+      if (reasons.length === 1 && reasons[0] === '不對') return reply('guideRejection', { decision: 'clarify' });
+      if (reasons[0] === '不對' && reasons[1] === '選錯案件了') return reply('guideRejection', { decision: 'reselect' });
+      throw new Error('Unexpected synthetic rejection reasons');
+    }
     if (text === '模擬模型供應商限流') {
       return Response.json({ error: { message: 'provider-private-fixture' } }, { status: 429 });
     }

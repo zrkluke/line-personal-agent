@@ -24,6 +24,7 @@ const replyApiState = path.join(sandbox, 'reply-api-state');
 const driveState = path.join(sandbox, 'drive-state');
 const revokedDriveState = path.join(sandbox, 'revoked-drive-state');
 const attachmentState = path.join(sandbox, 'attachment-state');
+const rejectionState = path.join(sandbox, 'rejection-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 let runtime;
@@ -245,7 +246,7 @@ function setDriveFolder(folder) {
 
 try {
   await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState),
-    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState)]);
+    mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState), mkdir(rejectionState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -845,6 +846,56 @@ const config :Workerd.Config = (
   assert.ok(withdrawn.operations.some(op => op.operationKey === withdrawnKey && op.state === 'blocked'));
   assert.equal(driveBinaryUploads().length, 1);
   console.log('PASS LINE unsend before intake and during Drive preflight prevents file upload');
+  await stop();
+
+  await start('drive-api.capnp', rejectionState);
+  await drainDeliveries('line-api');
+  await checkStatus(fixture('attachment-cases', { method: 'POST' }), 204);
+  const lineMessage = id => lineRequests().find(request => request.replyToken === 'fixture-reply-' + id)?.messages[0];
+  const actionsIn = id => lineMessage(id)?.quickReply?.items.map(item => item.action);
+  await attachmentAction(fileEvent('rejected-file'));
+  const badCase = actionsIn('rejected-file')?.[0].data;
+  await attachmentAction(drivePostback('reject-select', badCase));
+  const card = actionsIn('reject-select');
+  assert.deepEqual(card?.map(action => action.label), ['批准歸檔', '拒絕']);
+  const [previousApproval, reject] = card;
+  const rejected = await attachmentAction(drivePostback('foreign-reject', reject.data, synthetic.otherUser),
+    drivePostback('reject-file', reject.data), drivePostback('duplicate-reject', reject.data),
+    drivePostback('stale-approval', previousApproval.data));
+  assert.deepEqual(draft(rejected, 'foreign-reject'), { kind: 'unfinished' });
+  assert.equal(draft(rejected, 'reject-file').kind, 'rejection-prompt');
+  assert.equal(draft(rejected, 'duplicate-reject').proposalId, draft(rejected, 'reject-file').proposalId);
+  assert.deepEqual(draft(rejected, 'stale-approval'), { kind: 'unfinished' });
+  assert.match(lineMessage('reject-file')?.text, /已拒絕.*拒絕原因/);
+  assert.deepEqual(rejected.operations, []);
+
+  const vague = { ...event('vague-reason', '拒絕原因：不對'), replyToken: 'fixture-reply-vague-reason' };
+  const otherReason = { ...event('foreign-reason', '拒絕原因：不是這份'), replyToken: 'fixture-reply-foreign-reason',
+    source: { type: 'user', userId: synthetic.otherUser } };
+  await attachmentAction(otherReason, vague);
+  assert.match(lineMessage('foreign-reason')?.text, /沒有待填原因/);
+  assert.match(lineMessage('vague-reason')?.text, /已記錄.*需要改選案件.*補傳資料/);
+  await checkStatus(signed(packet({ ...vague, deliveryContext: { isRedelivery: true } })), 200);
+  assert.equal(modelRequests(), 1);
+  const explicit = { ...event('explicit-reason', '拒絕原因：選錯案件了'), replyToken: 'fixture-reply-explicit-reason' };
+  const advised = await attachmentAction(explicit);
+  assert.match(lineMessage('explicit-reason')?.text, /已記錄.*重新傳送附件.*正確案件.*另行批准/);
+  assert.equal(modelRequests(), 2);
+  assert.deepEqual(advised.operations, []);
+  assert.deepEqual(driveBinaryUploads(), []);
+
+  await attachmentAction(fileEvent('corrected-file'));
+  const correctCase = actionsIn('corrected-file')?.[1].data;
+  const reselection = await attachmentAction(drivePostback('corrected-select', correctCase));
+  assert.match(lineMessage('corrected-select')?.text, /案件 case-b/);
+  assert.deepEqual(reselection.operations, []);
+  const replacementApproval = actionsIn('corrected-select')?.[0].data;
+  assert.notEqual(replacementApproval, previousApproval.data);
+  const corrected = await attachmentAction(drivePostback('corrected-approve', replacementApproval));
+  assert.equal(corrected.operations.length, 1);
+  assert.equal(corrected.operations[0].state, 'succeeded');
+  assert.deepEqual(driveBinaryUploads().map(upload => upload.metadata.parents), [['fixture-folder-b']]);
+  console.log('PASS LINE rejection scopes the actor, blocks stale approval, clarifies, and requires separate approval on a corrected case');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

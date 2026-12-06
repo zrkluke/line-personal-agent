@@ -13,7 +13,10 @@ export const replyDraft = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('attachment'), sourceId, choices: z.array(z.object({ caseId, button })).max(10),
     next: z.object({ after: caseId, button }).optional() }),
   z.object({ kind: z.literal('attachment-unavailable') }),
-  z.object({ kind: z.literal('pending'), proposal, button }),
+  z.object({ kind: z.literal('pending'), proposal, button, rejectButton: button.optional() }),
+  z.object({ kind: z.literal('rejection-prompt'), proposalId: proposal.shape.proposalId }),
+  z.object({ kind: z.literal('rejection-guidance') }),
+  z.object({ kind: z.literal('rejection-input'), issue: z.enum(['busy', 'no-pending', 'invalid', 'processing']) }),
   z.object({ kind: z.literal('recorded'), operation }),
   z.object({ kind: z.literal('unfinished') }),
 ]);

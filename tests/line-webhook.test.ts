@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { MockLanguageModelV4 } from 'ai/test';
-import { askStep, check, find, finishReply, read, script, seed } from '../examples/synthetic.js';
+import { askStep, call, check, find, finishReply, read, script, seed, step } from '../examples/synthetic.js';
 import { CaseService } from '../src/case-service.js';
 import { Rejected } from '../src/domain.js';
 import { LineCaseActions } from '../src/line-case-actions.js';
@@ -300,6 +300,96 @@ test('LINE 按鈕與文字共用事件去重，跨種類或內容衝突時回滾
   assert.equal(db.prepare('SELECT count(*) AS n FROM line_postbacks').get()?.n, 1);
 });
 
+test('已驗簽 LINE 拒絕只能由提案操作者送出，保存原因後重跑不再問模型', async t => {
+  const db = memoryDb(t);
+  const channel = { ...config, actorsByLineUserId: new Map([
+    ...config.actorsByLineUserId, ['alternate-account', 'lawyer-a'],
+  ]) };
+  const now = Date.now();
+  const workflow = () => new LineCaseActions(db, channel, () => now);
+  const actions = workflow();
+  seed(db);
+  const send = await start(t, db, channel);
+  const key = (webhookEventId: string) => ({ destination: config.destination, webhookEventId });
+  const root = textEvent('reject-root', '請建議將 source-a 收進 case-a');
+  assert.equal((await send(packet(root))).status, 200);
+  const ask = await actions.processText(key('reject-root'), script(find(), read(), check()));
+  assert.ok(ask.kind === 'ask' && 'button' in ask && ask.button);
+  const pick = key('reject-pick');
+  assert.equal((await send(packet(postbackEvent(pick.webhookEventId, ask.button.data)))).status, 200);
+  const pending = actions.processPostback(pick);
+  assert.equal(pending.kind, 'pending');
+  const card = actions.messageForDelivery(pick, 'postback', 'synthetic-user', pending);
+  assert.deepEqual(card.buttons?.map(button => button.label), ['批准歸檔', '拒絕']);
+  const reject = key('reject-initiated');
+  const foreign = key('reject-forwarded');
+  const stale = key('reject-old-approval');
+  assert.equal((await send(packet(
+    postbackEvent(foreign.webhookEventId, pending.rejectButton.data, 'alternate-account'),
+    postbackEvent(reject.webhookEventId, pending.rejectButton.data),
+    postbackEvent(stale.webhookEventId, pending.button.data),
+  ))).status, 200);
+  assert.throws(() => actions.processPostback(foreign), Rejected);
+  const prompt = workflow().processPostback(reject);
+  assert.equal(prompt.kind, 'rejection-prompt');
+  assert.match(actions.messageForDelivery(reject, 'postback', 'synthetic-user', prompt).text, /已拒絕.*拒絕原因/);
+  assert.throws(() => actions.processPostback(stale), /提案已拒絕/);
+  assert.throws(() => actions.messageForDelivery(pick, 'postback', 'synthetic-user', pending), Rejected);
+
+  const reason = textEvent('reject-reason', '拒絕原因：這次不用歸檔了');
+  const wrongUser = { ...textEvent('wrong-reason', '拒絕原因：改選案件'), source: { type: 'user', userId: 'alternate-account' } };
+  assert.equal((await send(packet(wrongUser, reason))).status, 200);
+  assert.deepEqual(await workflow().processText(key('wrong-reason'), script()), { kind: 'rejection-input', issue: 'no-pending' });
+  const model = script(step(call('guideRejection', { decision: 'close' })));
+  const result = await workflow().processText(key('reject-reason'), model);
+  assert.deepEqual(result, { kind: 'rejection-guidance' });
+  assert.deepEqual(await workflow().processText(key('reject-reason'), model), result);
+  assert.equal(model.doGenerateCalls.length, 1);
+  assert.match(actions.messageForDelivery(key('reject-reason'), 'text', 'synthetic-user', result).text, /已記錄拒絕原因.*已結束/);
+  assert.deepEqual(db.prepare('SELECT reason FROM proposal_rejection_reasons').all().map(row => row.reason), ['這次不用歸檔了']);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 0);
+
+  db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'");
+  assert.throws(() => actions.messageForDelivery(key('reject-reason'), 'text', 'synthetic-user', result), Rejected);
+});
+
+test('舊提案遭撤權又恢復後，拒絕原因仍綁定正在等候的新提案', async t => {
+  const db = memoryDb(t);
+  const actions = new LineCaseActions(db, config);
+  seed(db);
+  db.exec("INSERT INTO sources VALUES ('source-b','case-b',1,'另一案件的合成資料。',1);"
+    + "INSERT INTO source_access VALUES ('lawyer-a','source-b')");
+  const send = await start(t, db);
+  const key = (webhookEventId: string) => ({ destination: config.destination, webhookEventId });
+  async function select(caseId: string, sourceId: string) {
+    const root = key('request-' + caseId);
+    assert.equal((await send(packet(textEvent(root.webhookEventId, `歸檔 ${sourceId} 到 ${caseId}`)))).status, 200);
+    const ask = await actions.processText(root, script(step(call('findCases', { query: caseId })),
+      step(call('readSource', { sourceId })), step(call('checkArchiveTarget', { sourceId, targetCaseId: caseId }))));
+    assert.ok(ask.kind === 'ask' && 'button' in ask && ask.button);
+    const pick = key('pick-' + caseId);
+    assert.equal((await send(packet(postbackEvent(pick.webhookEventId, ask.button.data)))).status, 200);
+    const pending = actions.processPostback(pick);
+    assert.equal(pending.kind, 'pending');
+    return pending;
+  }
+  const first = await select('case-a', 'source-a');
+  const second = await select('case-b', 'source-b');
+  async function reject(eventId: string, data: string) {
+    assert.equal((await send(packet(postbackEvent(eventId, data)))).status, 200);
+    return actions.processPostback(key(eventId));
+  }
+  assert.equal((await reject('reject-a', first.rejectButton.data)).kind, 'rejection-prompt');
+  assert.deepEqual(await reject('reject-b-busy', second.rejectButton.data), { kind: 'rejection-input', issue: 'busy' });
+  db.exec("DELETE FROM source_access WHERE actorId='lawyer-a' AND sourceId='source-a'");
+  assert.equal((await reject('reject-b', second.rejectButton.data)).kind, 'rejection-prompt');
+  db.exec("INSERT INTO source_access VALUES ('lawyer-a','source-a')");
+  assert.equal((await send(packet(textEvent('reason-b', '拒絕原因：案件乙不需歸檔')))).status, 200);
+  assert.deepEqual(await actions.processText(key('reason-b'), script(step(call('guideRejection', { decision: 'close' })))),
+    { kind: 'rejection-guidance' });
+  assert.equal(db.prepare('SELECT proposalId FROM proposal_rejection_reasons').get()?.proposalId, second.proposal.proposalId);
+});
+
 test('已驗簽 LINE 按鈕重啟後仍能選案及批准，換事件重送也只處理一次', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'line-case-action-test-'));
   const file = join(directory, 'line.sqlite');
@@ -379,6 +469,8 @@ test('已驗簽 LINE 按鈕重啟後仍能選案及批准，換事件重送也�
   assert.deepEqual(await dispatch(), completed);
   assert.equal(runs, 1);
   assert.deepEqual(third.actions.processPostback(key('approve-again')), { kind: 'recorded', operation: completed });
+  assert.equal((await sendThird(packet(postbackEvent('reject-after-approval', chosen.rejectButton.data)))).status, 200);
+  assert.throws(() => third.actions.processPostback(key('reject-after-approval')), Rejected);
   assert.equal(third.db.prepare('SELECT count(*) AS n FROM proposals').get()?.n, 1);
   assert.equal(third.db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 1);
   third.db.close();
