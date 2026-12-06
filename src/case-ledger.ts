@@ -9,11 +9,18 @@ import {
 import type { CaseSql } from './case-sql.js';
 import { attachmentMetadata, lineFileSource } from './line-attachments.js';
 import type { LineFileEvent } from './line-events.js';
+import { groupCaseLinked, type GroupScope } from './line-groups.js';
 import { latestLineRejection, rejectionClosed } from './line-rejections.js';
 
 const lifetime = 15 * 60 * 1000;
 const requestBinding = z.tuple([z.literal('request'), actorId, z.string()]);
 const attachmentCaseSummary = caseSummary.extend({ sameName: z.union([z.literal(0), z.literal(1)]) });
+const groupCandidate = `(? IS NULL OR EXISTS (
+  SELECT 1 FROM line_group_cases g WHERE g.caseId=c.caseId AND g.groupId=? AND g.destination=? AND g.providerId=?
+))`;
+function candidateScope(scope: GroupScope | undefined) {
+  return [scope?.groupId ?? null, scope?.groupId ?? null, scope?.destination ?? null, scope?.providerId ?? null];
+}
 const askCause = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('missing-context') }),
   z.strictObject({ kind: z.literal('changed-selection') }),
@@ -206,7 +213,8 @@ export class CaseLedger {
     const target = this.sql.one('SELECT 1 FROM cases WHERE caseId=? AND destination=?', p.caseId, p.destination);
     const attachment = attachmentMetadata(this.sql, p.sourceId);
     if (!target || current.version !== p.sourceVersion || p.expiresAt <= this.now()
-      || (attachment && (!attachment.available || attachment.expiresAt <= this.now()))) {
+      || (attachment && (!attachment.available || attachment.expiresAt <= this.now()
+        || (attachment.groupId && !groupCaseLinked(this.sql, { ...attachment, groupId: attachment.groupId }, p.caseId))))) {
       throw new Rejected('提案已過期，或來源、目的地已變更');
     }
     return current;
@@ -271,15 +279,15 @@ export class CaseLedger {
     return snapshot;
   }
 
-  attachmentCases(actor: ActorId, after: CaseId | null, excluded: CaseId | null = null) {
+  attachmentCases(actor: ActorId, after: CaseId | null, excluded: CaseId | null, scope?: GroupScope) {
     return this.sql.all(`
       SELECT c.caseId,c.name FROM cases c JOIN case_access a USING(caseId)
-      WHERE a.actorId=? AND (? IS NULL OR c.caseId>?) AND (? IS NULL OR c.caseId<>?)
+      WHERE a.actorId=? AND (? IS NULL OR c.caseId>?) AND (? IS NULL OR c.caseId<>?) AND ${groupCandidate}
       ORDER BY c.caseId LIMIT 11
-    `, actor, after, after, excluded, excluded).map(row => caseSummary.parse(row));
+    `, actor, after, after, excluded, excluded, ...candidateScope(scope)).map(row => caseSummary.parse(row));
   }
 
-  attachmentCasesForReply(actor: ActorId, ids: readonly CaseId[]) {
+  attachmentCasesForReply(actor: ActorId, ids: readonly CaseId[], scope?: GroupScope) {
     return this.sql.all(`
       SELECT c.caseId,c.name,EXISTS (
         SELECT 1 FROM cases other JOIN case_access a ON a.caseId=other.caseId
@@ -287,8 +295,8 @@ export class CaseLedger {
       ) AS sameName
       FROM json_each(?) requested JOIN cases c ON c.caseId=requested.value
       JOIN case_access access ON access.caseId=c.caseId
-      WHERE access.actorId=? ORDER BY requested.key
-    `, JSON.stringify(ids), actor).map(row => attachmentCaseSummary.parse(row));
+      WHERE access.actorId=? AND ${groupCandidate} ORDER BY requested.key
+    `, JSON.stringify(ids), actor, ...candidateScope(scope)).map(row => attachmentCaseSummary.parse(row));
   }
 
   attachmentReselection(actor: ActorId, id: SourceId, reason: EventId) {
@@ -322,6 +330,9 @@ export class CaseLedger {
       if (!attachment?.available || attachment.expiresAt <= this.now() || attachment.actorId !== input.actorId
         || attachment.userId !== input.userId) throw new Rejected('附件無法使用');
       this.requireCaseAccess(input.actorId, caseId);
+      if (attachment.groupId && !groupCaseLinked(this.sql, { ...attachment, groupId: attachment.groupId }, caseId)) {
+        throw new Rejected('案件已不在這個群組的綁定範圍');
+      }
       if (reselectionEventId) {
         const original = this.attachmentReselection(input.actorId, sourceId, reselectionEventId);
         if (original.caseId === caseId) throw new Rejected('請選擇其他案件');
@@ -375,6 +386,7 @@ export class CaseLedger {
         WHERE r.proposalId=? AND r.expiresAt>? AND r.expiresAt>? AND x.readyAt<=? AND x.replacementSourceId IS NULL
           AND n.decision='replace' AND old.userId=? AND old.actorId=p.actorId AND old.destination=? AND old.providerId=?
           AND NOT EXISTS (SELECT 1 FROM sources WHERE sourceId=?)
+          AND NOT EXISTS (SELECT 1 FROM line_attachment_groups WHERE sourceId=old.sourceId)
       `, latest, this.now(), timestamp, timestamp, userId, destination, providerId, id);
       if (!pending) return;
 

@@ -8,7 +8,8 @@ import { assess } from '../src/agent.js';
 import { DriveArchiveQueue, driveArchiveSchema } from '../src/cloudflare/drive-archive-queue.js';
 import { actorId, caseId, eventId, Rejected, request, type Archive, type Proposal } from '../src/domain.js';
 import { storeLineAttachment } from '../src/line-attachments.js';
-import { lineFileEvent } from '../src/line-events.js';
+import { lineFileEvent, lineTextEvent } from '../src/line-events.js';
+import { LineGroups } from '../src/line-groups.js';
 import { LineRejections } from '../src/line-rejections.js';
 import { nodeCaseSql } from '../src/node-case-sql.js';
 import { click, propose, setup, startWorker, turn } from './helpers.js';
@@ -232,6 +233,58 @@ test('Drive 送出前可採另一個仍有效的 Drive 批准，舊批准無法�
   service.approve({ ...click(second), eventId: 'drive-approve-a' }, (key, p) => queue.enqueue(key, p, 'user-a'));
   assert.equal(queue.sourceForUpload(claim, channel)?.version, second.sourceVersion);
   assert.equal(sql.transaction(() => queue.claimNext(channel)), undefined);
+});
+
+test('群組綁定確認限原帳號、原群組及仍有權限的案件', t => {
+  const { db, service, clock } = setup(t);
+  const sql = nodeCaseSql(db);
+  const groups = new LineGroups(sql, () => clock.now);
+  const root = {
+    destination: 'fixture-bot', providerId: 'fixture-provider', userId: 'user-a', actorId: 'lawyer-a',
+    webhookEventId: 'group-bind', messageId: 'group-message', timestamp: clock.now, text: '//群組綁定',
+  };
+  const publicEvent = lineTextEvent.parse({ ...root, groupId: 'group-a' });
+  const direct = lineTextEvent.parse(root);
+  const caseA = caseId.parse('case-a');
+  const caseB = caseId.parse('case-b');
+  const request = eventId.parse('group-bind-event');
+  const code = groups.issue(publicEvent, request, null);
+  assert.equal(groups.issue(publicEvent, request, null), code);
+  const wrongGroup = lineTextEvent.parse({ ...root, groupId: 'group-b' });
+  assert.throws(() => groups.publicHint(wrongGroup, request, code), Rejected);
+  assert.throws(() => groups.confirm(publicEvent, code, caseA), Rejected);
+  const sameActorOtherUser = lineTextEvent.parse({ ...root, userId: 'other-user' });
+  assert.throws(() => groups.confirm(sameActorOtherUser, code, caseA), Rejected);
+  assert.throws(() => groups.confirm(direct, code, caseId.parse('case-private')), /無權/);
+
+  assert.ok(groups.bindingForReply(direct, code, caseA));
+  db.exec("DELETE FROM case_access WHERE actorId='lawyer-a' AND caseId='case-a'");
+  assert.throws(() => groups.confirm(direct, code, caseA), /無權/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM line_group_cases').get()?.n, 0);
+  db.exec("INSERT INTO case_access VALUES ('lawyer-a','case-a')");
+  groups.confirm(direct, code, caseA);
+  groups.confirm(direct, code, caseA);
+  assert.throws(() => groups.confirm(direct, code, caseB), Rejected);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM line_group_cases').get()?.n, 1);
+
+  const fileEvent = lineFileEvent.parse({ ...publicEvent, webhookEventId: 'group-file',
+    file: { messageId: 'group-file-message', name: '測試群組附件.pdf', size: 1 } });
+  const file = storeLineAttachment(sql, fileEvent, new Uint8Array([42]), clock.now);
+  assert.ok(file);
+  const choice = { actorId: fileEvent.actorId, userId: fileEvent.userId, sourceId: file };
+  assert.throws(() => service.selectAttachment({ ...choice, caseId: caseB, eventId: eventId.parse('wrong-group-case') }),
+    /已不在這個群組/);
+  const selected = service.selectAttachment({ ...choice, caseId: caseA, eventId: eventId.parse('select-group-case') });
+  assert.equal(selected.kind, 'pending');
+  db.exec("DELETE FROM line_group_cases WHERE caseId='case-a'");
+  assert.throws(() => service.approve({ ...click(selected.proposal), eventId: 'group-link-revoked' }), Rejected);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM operations').get()?.count, 0);
+  db.exec("INSERT INTO line_group_cases VALUES ('fixture-bot','fixture-provider','group-a','case-a','lawyer-a')");
+
+  const nextCode = groups.issue(publicEvent, eventId.parse('group-another-binding'), null);
+  clock.now += 15 * 60_000;
+  assert.throws(() => groups.confirm(direct, nextCode, caseB), Rejected);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM line_group_cases').get()?.n, 1);
 });
 
 test('已批准的 LINE 附件只可在原頻道與 provider 派送', t => {

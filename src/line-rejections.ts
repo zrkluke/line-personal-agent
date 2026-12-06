@@ -169,6 +169,7 @@ export class LineRejections {
           SELECT n.eventId,? FROM proposal_rejection_reasons n JOIN proposals p USING(proposalId)
           JOIN line_attachments l USING(sourceId)
           WHERE n.eventId=? AND n.decision='replace'
+            AND NOT EXISTS (SELECT 1 FROM line_attachment_groups WHERE sourceId=l.sourceId)
           ON CONFLICT(reasonEventId) DO NOTHING
         `, Math.max(event.timestamp, this.now()), key);
       }

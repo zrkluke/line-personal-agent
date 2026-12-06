@@ -1,5 +1,6 @@
 import { caseRegistrySchema } from './case-registry.js';
 import { lineAttachmentSchema } from './line-attachments.js';
+import { lineGroupSchema } from './line-groups.js';
 
 export const schema = `
   CREATE TABLE IF NOT EXISTS cases (
@@ -60,5 +61,6 @@ export const schema = `
     selectionEventId TEXT UNIQUE REFERENCES events
   ) STRICT;
   ${lineAttachmentSchema}
+  ${lineGroupSchema}
   ${caseRegistrySchema}
 `;

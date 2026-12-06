@@ -8,12 +8,14 @@ import type { CaseSql } from './case-sql.js';
 import { approval, archiveSelection, attachmentChoice, caseId, eventId, Rejected, request,
   type AttachmentChoice, type CaseId, type OperationKey, type Proposal, type ProposalId, type SourceId } from './domain.js';
 import { attachmentMetadata } from './line-attachments.js';
-import { lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineFileEvent,
+import { groupBindingCommand, lineActionData, lineActionPrefix, type LineEventKey, type LineEventKind, type LineFileEvent,
   type LineInboxEvent, type LineTextEvent, type LinePostbackEvent } from './line-events.js';
+import { groupCode, hasVisibleGroupCases, LineGroups, parseGroupCommand } from './line-groups.js';
 import type { LineButton, LineReplyMessage, ReplyDraft } from './line-reply.js';
 import { isArchiveCloseText, LineRejections, rejectionReason, rejectionReasonPrefix } from './line-rejections.js';
 
 const command = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('confirm-group-binding'), code: groupCode, caseId }),
   z.object({ kind: z.literal('register-another-case'), requestId: eventId }),
   z.object({ kind: z.literal('case-list-next'), after: caseId }),
   archiveSelection.omit({ actorId: true, eventId: true, intent: true }).extend({ kind: z.literal('select') }),
@@ -79,6 +81,7 @@ export class LineCaseWorkflow {
   private readonly channel: LineChannel;
   private readonly rejections: LineRejections;
   private readonly registry: CaseRegistry;
+  private readonly groups: LineGroups;
 
   constructor(private readonly sql: CaseSql, readonly inbox: LineEventsReader, private readonly cases: CaseLedger,
     channel: LineChannel, private readonly assertCurrent?: () => void,
@@ -87,6 +90,7 @@ export class LineCaseWorkflow {
     this.channel = { ...channel, actorsByLineUserId: new Map(channel.actorsByLineUserId) };
     this.rejections = new LineRejections(sql, cases, now, assertCurrent);
     this.registry = new CaseRegistry(sql, now, assertCurrent);
+    this.groups = new LineGroups(sql, now, assertCurrent);
   }
 
   private requireEvent<T extends LineInboxEvent>(event: T | undefined): T {
@@ -117,7 +121,7 @@ export class LineCaseWorkflow {
   private buttonData(data: string, kind: Command['kind']): LineButton {
     const labels = {
       select: '選擇此案件與來源', approve: '批准歸檔', reject: '拒絕',
-      'register-another-case': '確認另立一案', 'case-list-next': '下一頁案件',
+      'register-another-case': '確認另立一案', 'case-list-next': '下一頁案件', 'confirm-group-binding': '確認綁定',
       'select-attachment': '選這案', 'attachment-next': '更多案件',
     } satisfies Record<Command['kind'], string>;
     return {
@@ -184,10 +188,11 @@ export class LineCaseWorkflow {
   attachmentChoices(event: LineInboxEvent, target: AttachmentChoice, after: CaseId | null = null):
     Extract<ReplyDraft, { kind: 'attachment' }> {
     this.requireEvent(event);
-    this.requireAttachment(event, target.sourceId);
+    const attachment = this.requireAttachment(event, target.sourceId);
+    const scope = attachment.groupId ? { ...attachment, groupId: attachment.groupId } : undefined;
     const prior = target.reselectionEventId
       ? this.cases.attachmentReselection(event.actorId, target.sourceId, target.reselectionEventId) : undefined;
-    const cases = this.cases.attachmentCases(event.actorId, after, prior?.caseId ?? null);
+    const cases = this.cases.attachmentCases(event.actorId, after, prior?.caseId ?? null, scope);
     const choices = cases.slice(0, 10).map(({ caseId }) => ({
       caseId, button: this.button(event, { kind: 'select-attachment', ...target, caseId }),
     }));
@@ -198,8 +203,18 @@ export class LineCaseWorkflow {
     return { kind: 'attachment', ...target, choices, next };
   }
 
+  permitsFileIntake(event: LineFileEvent) {
+    this.requireEvent(event);
+    return !event.groupId || hasVisibleGroupCases(this.sql, { ...event, groupId: event.groupId }, event.actorId);
+  }
+
   processAttachment(event: LineFileEvent, id: SourceId): ReplyDraft {
     this.requireEvent(event);
+    if (event.groupId) {
+      if (!this.permitsFileIntake(event)) return { kind: 'group-file-unavailable' };
+      this.requireAttachment(event, id);
+      return { kind: 'group-handoff', code: this.groups.issue(event, requestId(event), id) };
+    }
     const replacement = this.queueDriveArchive && this.cases.replaceAttachment(event);
     if (!replacement) return this.attachmentChoices(event, { sourceId: id });
     if (replacement.kind !== 'pending') return replacement;
@@ -228,6 +243,21 @@ export class LineCaseWorkflow {
 
   async processText(key: LineEventKey, model?: Exclude<LanguageModel, string>) {
     const event = this.requireEvent(this.inbox.text(key));
+    if (event.groupId) {
+      if (event.text.trim() !== groupBindingCommand) throw new Rejected('群組指令無法使用');
+      return { kind: 'group-handoff' as const, code: this.groups.issue(event, requestId(event), null) };
+    }
+    const groupCommand = parseGroupCommand(event.text);
+    if (groupCommand?.kind === 'usage') return { kind: 'group-command-help' as const };
+    if (groupCommand?.kind === 'file') {
+      return this.attachmentChoices(event, { sourceId: this.groups.file(event, groupCommand.code) });
+    }
+    if (groupCommand?.kind === 'bind') {
+      const { code, caseId } = groupCommand;
+      this.groups.bindingForReply(event, code, caseId);
+      return { kind: 'group-binding-confirm' as const, code, caseId,
+        button: this.button(event, { kind: 'confirm-group-binding', code, caseId }) };
+    }
     const caseCommand = parseCaseCommand(event.text);
     if (caseCommand) return this.processCaseCommand(event, caseCommand);
     if (isArchiveCloseText(event.text)) {
@@ -245,7 +275,8 @@ export class LineCaseWorkflow {
   }
 
   handlesTextWithoutModel(event: LineTextEvent) {
-    return parseCaseCommand(event.text) !== undefined || this.isRejectionReason(event);
+    return event.groupId !== undefined || parseGroupCommand(event.text) !== undefined
+      || parseCaseCommand(event.text) !== undefined || this.isRejectionReason(event);
   }
 
   private isRejectionReason(event: LineTextEvent) {
@@ -284,7 +315,12 @@ export class LineCaseWorkflow {
 
   processPostback(key: LineEventKey) {
     const event = this.requireEvent(this.inbox.postback(key));
+    if (event.groupId) throw new Rejected('請在私訊處理案件');
     const action = this.loadCommand(event, event.data);
+    if (action.kind === 'confirm-group-binding') {
+      this.groups.confirm(event, action.code, action.caseId);
+      return { kind: 'group-bound' as const, code: action.code, caseId: action.caseId };
+    }
     if (action.kind === 'register-another-case') return this.registry.confirm(action.requestId, event, this.channel.caseFolderId);
     if (action.kind === 'case-list-next') return this.caseList(event, action.after);
     const identity = { actorId: event.actorId, eventId: event.data };
@@ -328,7 +364,26 @@ export class LineCaseWorkflow {
     const event = this.requireEvent(kind === 'text' ? this.inbox.text(key)
       : kind === 'file' ? this.inbox.file?.(key) : this.inbox.postback(key));
     if (event.userId !== userId) throw new Rejected('收件者已失效');
+    if (event.groupId) {
+      if (draft.kind === 'group-handoff') return { text: this.groups.publicHint(event, requestId(event), draft.code) };
+      if (draft.kind === 'group-file-unavailable') return { text: '此附件目前無法處理。可由有權限的律師在私訊重新提交。' };
+      throw new Rejected('僅可在私訊顯示案件資料');
+    }
     switch (draft.kind) {
+      case 'group-handoff':
+      case 'group-file-unavailable':
+        throw new Rejected('群組回覆來源不符');
+      case 'group-command-help':
+        return { text: '請使用群組提供的代碼。\n綁定請輸入 //綁定群組 代碼 內部案件ID。\n處理附件請輸入 //群組附件 代碼。' };
+      case 'group-binding-confirm': {
+        const name = this.groups.bindingForReply(event, draft.code, draft.caseId);
+        return { text: `要將代碼 ${draft.code} 所對應的群組綁定到案件「${name}」（${draft.caseId}）嗎？`,
+          button: this.buttonForReply(event, draft.button, { kind: 'confirm-group-binding', code: draft.code, caseId: draft.caseId }) };
+      }
+      case 'group-bound': {
+        const name = this.groups.bindingForReply(event, draft.code, draft.caseId, true);
+        return { text: `群組已綁定案件「${name}」（${draft.caseId}）。` };
+      }
       case 'case-command-help':
         return { text: caseHelp[draft.issue] };
       case 'case-registered': {
@@ -418,6 +473,7 @@ export class LineCaseWorkflow {
     };
     if (decision === 'replace' && file) {
       if (!this.queueDriveArchive) return '已記錄拒絕原因。Google Drive 歸檔尚未啟用。';
+      if (file.groupId) return '已記錄拒絕原因。請在原群組傳送更新的附件，再到私訊選案並另行批准。';
       if (!this.rejections.waitingForAttachment(event, key, proposal.proposalId)) {
         return '已記錄拒絕原因。這張提案已無待補傳的附件。';
       }
@@ -444,7 +500,8 @@ export class LineCaseWorkflow {
       this.cases.attachmentReselection(event.actorId, target.sourceId, target.reselectionEventId);
     }
     const choices = new Map(draft.choices.map(choice => [choice.caseId, choice.button]));
-    const visible = this.cases.attachmentCasesForReply(event.actorId, [...choices.keys()]);
+    const scope = file.groupId ? { ...file, groupId: file.groupId } : undefined;
+    const visible = this.cases.attachmentCasesForReply(event.actorId, [...choices.keys()], scope);
     const cards = visible.map(({ caseId, name, sameName }) => {
       const button = choices.get(caseId);
       if (!button) throw new Rejected('選案按鈕已失效');
@@ -464,6 +521,7 @@ export class LineCaseWorkflow {
         { kind: 'attachment-next', ...target, after: draft.next.after }),
     });
     if (cards.length === 0) return { text: received + '目前沒有可選擇的案件。' };
-    return { text: received + '選案後，再另行批准歸檔。', cards };
+    const instruction = scope ? '請選擇這份群組附件要歸到哪個案件，再另行批准。' : '選案後，再另行批准歸檔。';
+    return { text: received + instruction, cards };
   }
 }

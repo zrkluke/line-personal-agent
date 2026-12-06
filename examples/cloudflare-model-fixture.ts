@@ -71,7 +71,7 @@ function lineFileContent(request: Request, url: URL) {
     'message-paged-file', 'message-replacement-original', 'message-replacement-foreign',
     'message-replacement-extra', 'message-replacement-delayed', 'message-close-original',
     'message-close-next', 'message-close-after-replacement', 'message-registration-file',
-    'message-registration-foreign-file'].includes(id ?? '')
+    'message-registration-foreign-file', 'message-group-original', 'message-group-withdrawn'].includes(id ?? '')
     ? new Response(sampleLineFile) : new Response(null, { status: 404 });
 }
 

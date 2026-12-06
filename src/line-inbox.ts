@@ -80,10 +80,12 @@ export class LineInbox {
 
   private sameOrNew(event: LineTextEvent | LinePostbackEvent) {
     const key = [event.destination, event.webhookEventId] as const;
-    if ('data' in event) {
-      return !this.findText.get(...key) && (this.insertPostback.run(event).changes > 0 || this.matchPostback.get(event));
+    const { groupId, ...direct } = event;
+    if (groupId) return false;
+    if ('data' in direct) {
+      return !this.findText.get(...key) && (this.insertPostback.run(direct).changes > 0 || this.matchPostback.get(direct));
     }
-    return !this.findPostback.get(...key) && (this.insert.run(event).changes > 0 || this.match.get(event));
+    return !this.findPostback.get(...key) && (this.insert.run(direct).changes > 0 || this.match.get(direct));
   }
 
   store(events: readonly (LineTextEvent | LinePostbackEvent)[]): 'saved' | 'conflict' {

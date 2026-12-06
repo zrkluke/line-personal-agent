@@ -6,6 +6,8 @@ export function isStorableText(value: string): boolean {
 }
 
 const identifier = z.string().min(1).refine(isStorableText);
+export const lineGroupId = identifier.max(128).brand<'LineGroupId'>();
+export const groupBindingCommand = '//群組綁定';
 
 const lineEvent = z.object({
   destination: identifier.brand<'LineDestination'>(),
@@ -14,6 +16,7 @@ const lineEvent = z.object({
   userId: identifier.brand<'LineUserId'>(),
   actorId: actorId.refine(isStorableText),
   timestamp: z.int().nonnegative(),
+  groupId: lineGroupId.optional(),
 });
 
 export const lineTextEvent = lineEvent.extend({
@@ -29,17 +32,18 @@ export const lineFileEvent = lineEvent.extend({
   file: z.strictObject({ messageId: identifier.max(128), name: lineFileName, size: z.int().nonnegative() }),
 });
 export const lineUnsendEvent = lineEvent.extend({ unsentMessageId: identifier.max(128) });
+const lineGroupUnsendEvent = lineUnsendEvent.omit({ userId: true, actorId: true }).extend({ groupId: lineGroupId }).strict();
 
 export const lineInboxEvent = z.union([lineTextEvent.strict(), linePostbackEvent.strict(), lineFileEvent.strict(), lineUnsendEvent.strict()]);
 export const lineReplyToken = z.string().regex(/^[!-~]+$/);
 export const receivedLineEvent = z.object({
-  event: lineInboxEvent, replyToken: lineReplyToken.optional(), isRedelivery: z.boolean(),
+  event: z.union([lineInboxEvent, lineGroupUnsendEvent]), replyToken: lineReplyToken.optional(), isRedelivery: z.boolean(),
 });
 
 export type LineTextEvent = z.infer<typeof lineTextEvent>;
 export type LinePostbackEvent = z.infer<typeof linePostbackEvent>;
 export type LineFileEvent = z.infer<typeof lineFileEvent>;
-export type LineUnsendEvent = z.infer<typeof lineUnsendEvent>;
+export type LineUnsendEvent = z.infer<typeof lineUnsendEvent> | z.infer<typeof lineGroupUnsendEvent>;
 export type LineInboxEvent = z.infer<typeof lineInboxEvent>;
 export type LineEventKey = { destination: string; webhookEventId: string };
 export type LineEventKind = 'text' | 'postback' | 'file';
@@ -69,7 +73,7 @@ const eventHeader = z.object({
   replyToken: z.unknown().optional(),
   deliveryContext: z.unknown().optional(),
 });
-const sourceHeader = z.object({ type: tag, userId: z.unknown().optional() });
+const sourceHeader = z.object({ type: tag, userId: z.unknown().optional(), groupId: z.unknown().optional() });
 const messageHeader = z.object({ type: tag, id: z.unknown().optional(), text: z.unknown().optional(),
   fileName: z.unknown().optional(), fileSize: z.unknown().optional() });
 const postbackHeader = z.object({ data: z.string() });
@@ -106,15 +110,34 @@ export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig, acce
 
     const source = sourceHeader.safeParse(event.data.source);
     if (!source.success) return 'invalid_body';
-    if (source.data.type !== 'user') continue;
+    const group = source.data.type === 'group';
+    if (source.data.type !== 'user' && (!acceptFiles || !group)) continue;
+    if (group && event.data.type === 'postback') continue;
+    const groupId = group ? lineGroupId.safeParse(source.data.groupId).data : undefined;
+    if (group && !groupId) return 'invalid_body';
+
+    const isRedelivery = redeliveryContext.safeParse(event.data.deliveryContext).success;
+    if (groupId && event.data.type === 'unsend') {
+      const unsend = z.object({ messageId: identifier.max(128) }).safeParse(event.data.unsend);
+      if (!unsend.success) return 'invalid_body';
+      const normalized = lineGroupUnsendEvent.safeParse({
+        destination: config.destination, providerId: config.providerId, groupId,
+        timestamp: event.data.timestamp, webhookEventId: event.data.webhookEventId, unsentMessageId: unsend.data.messageId,
+      });
+      if (!normalized.success) return 'invalid_body';
+      events.push({ event: normalized.data, isRedelivery });
+      continue;
+    }
 
     const user = userId.safeParse(source.data.userId);
-    if (!user.success) return 'invalid_body';
+    if (!user.success) {
+      if (group && source.data.userId === undefined) continue;
+      return 'invalid_body';
+    }
     const actor = config.actorsByLineUserId.get(user.data);
     if (actor === undefined) continue;
 
     const replyToken = lineReplyToken.safeParse(event.data.replyToken).data;
-    const isRedelivery = redeliveryContext.safeParse(event.data.deliveryContext).success;
     const identity = {
       destination: config.destination,
       providerId: config.providerId,
@@ -122,6 +145,7 @@ export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig, acce
       userId: user.data,
       actorId: actor,
       timestamp: event.data.timestamp,
+      ...(groupId ? { groupId } : {}),
     };
     if (event.data.type === 'unsend') {
       const unsend = z.object({ messageId: identifier.max(128) }).safeParse(event.data.unsend);
@@ -151,6 +175,7 @@ export function parseWebhookEvents(body: Uint8Array, config: WebhookConfig, acce
       continue;
     }
     if (message.data.type !== 'text') continue;
+    if (group && (typeof message.data.text !== 'string' || message.data.text.trim() !== groupBindingCommand)) continue;
     const normalized = lineTextEvent.safeParse({ ...identity, messageId: message.data.id, text: message.data.text });
     if (!normalized.success) return 'invalid_body';
     events.push({ event: normalized.data, replyToken, isRedelivery });

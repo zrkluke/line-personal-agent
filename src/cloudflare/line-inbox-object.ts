@@ -3,7 +3,8 @@ import type { LanguageModel } from 'ai';
 import { CaseLedger } from '../case-ledger.js';
 import type { CaseSql, SqlRow, SqlValue } from '../case-sql.js';
 import { driveFileId, Rejected, type OperationKey } from '../domain.js';
-import { attachmentMetadata, isLineFileUnsent, lineFileSource, recordLineFileUnsend, storeLineAttachment } from '../line-attachments.js';
+import { attachmentMetadata, isLineFileUnsent, isRecentGroupAttachment, lineFileSource,
+  recordLineFileUnsend, storeLineAttachment } from '../line-attachments.js';
 import { LineCaseWorkflow, lineCommandSchema } from '../line-case-workflow.js';
 import { LineDeliveryLedger, lineDeliverySchema } from '../line-delivery-ledger.js';
 import { lineFileEvent, lineInboxEvent, linePostbackEvent, lineTextEvent, receivedLineEvent,
@@ -173,7 +174,12 @@ export class LineInboxObject {
     const attachmentExpiry = z.int().nullable().parse(this.sql.one(
       'SELECT MIN(expiresAt) AS expiry FROM line_attachments WHERE payload IS NOT NULL',
     )?.expiry);
-    const times = [workTime, workLeaseExpiry, deliveryTime, archiveTime, tokenExpiry, attachmentExpiry].filter(time => time !== null);
+    this.sql.write('DELETE FROM line_group_file_unsends WHERE expiresAt<=?', now);
+    const groupUnsendExpiry = z.int().nullable().parse(
+      this.sql.one('SELECT MIN(expiresAt) AS expiry FROM line_group_file_unsends')?.expiry,
+    );
+    const times = [workTime, workLeaseExpiry, deliveryTime, archiveTime, tokenExpiry, attachmentExpiry, groupUnsendExpiry]
+      .filter(time => time !== null);
     if (times.length === 0) {
       if (current !== null) await this.storage.deleteAlarm();
       return;
@@ -190,6 +196,10 @@ export class LineInboxObject {
     try {
       await this.storage.transaction(async () => {
         for (const { event, replyToken, isRedelivery } of batch.data.events) {
+          if ('unsentMessageId' in event && event.groupId) {
+            recordLineFileUnsend(this.sql, event);
+            continue;
+          }
           const expiresAt = isRedelivery ? Math.min(receiveDeadline, event.timestamp + redeliveryWindowMs) : receiveDeadline;
           const payload = JSON.stringify(event);
           const key = [event.destination, event.webhookEventId] as const;
@@ -279,19 +289,25 @@ export class LineInboxObject {
     channel: ReturnType<typeof readChannel>, current: () => void): Promise<ReplyDraft> {
     if (event.destination !== channel.destination || event.providerId !== channel.providerId
       || channel.actorsByLineUserId.get(event.userId) !== event.actorId) throw new Rejected('附件操作者已失效');
+    const unavailable = event.groupId ? { kind: 'group-file-unavailable' as const } : { kind: 'attachment-unavailable' as const };
     const id = lineFileSource(event);
-    if (isLineFileUnsent(this.sql, event)) return { kind: 'attachment-unavailable' };
+    if (!isRecentGroupAttachment(event, Date.now()) || !workflow.permitsFileIntake(event)
+      || isLineFileUnsent(this.sql, event)) return unavailable;
     const stored = attachmentMetadata(this.sql, id);
     if (stored) {
       if (stored.fileName !== event.file.name || stored.byteCount !== event.file.size || !stored.available
-        || stored.expiresAt <= Date.now()) return { kind: 'attachment-unavailable' };
+        || stored.groupId !== (event.groupId ?? null) || stored.expiresAt <= Date.now()) return unavailable;
       return workflow.processAttachment(event, id);
     }
     const bytes = await this.fileReader?.(event.file);
-    current();
-    if (!bytes || isLineFileUnsent(this.sql, event) || !storeLineAttachment(this.sql, event, bytes, Date.now())) {
-      return { kind: 'attachment-unavailable' };
-    }
+    const staged = bytes && this.sql.transaction(() => {
+      current();
+      const now = Date.now();
+      if (isRecentGroupAttachment(event, now) && workflow.permitsFileIntake(event) && !isLineFileUnsent(this.sql, event)) {
+        return storeLineAttachment(this.sql, event, bytes, now);
+      }
+    });
+    if (!staged) return unavailable;
     return workflow.processAttachment(event, id);
   }
 

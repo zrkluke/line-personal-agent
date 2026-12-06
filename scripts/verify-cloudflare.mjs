@@ -28,6 +28,7 @@ const rejectionState = path.join(sandbox, 'rejection-state');
 const replacementState = path.join(sandbox, 'replacement-state');
 const closeState = path.join(sandbox, 'close-state');
 const registrationState = path.join(sandbox, 'registration-state');
+const groupState = path.join(sandbox, 'group-state');
 const synthetic = { destination: 'test-bot', provider: 'test-provider', secret: 'local-test-secret',
   user: 'test-user', otherUser: 'test-other-user' };
 const bytes = [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x80, 0x0d, 0x0a];
@@ -266,7 +267,7 @@ function setDriveFolder(folder) {
 try {
   await Promise.all([mkdir(state), mkdir(prodState), mkdir(legacyState), mkdir(deliveryState),
     mkdir(replyApiState), mkdir(driveState), mkdir(revokedDriveState), mkdir(attachmentState),
-    mkdir(rejectionState), mkdir(replacementState), mkdir(closeState), mkdir(registrationState)]);
+    mkdir(rejectionState), mkdir(replacementState), mkdir(closeState), mkdir(registrationState), mkdir(groupState)]);
   const bundleOptions = { absWorkingDir: repo, bundle: true, format: 'esm', platform: 'browser', target: 'es2024',
     external: ['node:*'] };
   await Promise.all([
@@ -350,7 +351,7 @@ const config :Workerd.Config = (
   const exactly = empty.padEnd(65_536);
   await checkStatus(signed(exactly, { chunked: true }), 200);
   await checkStatus(signed(exactly + ' ', { chunked: true }), 413);
-  await checkStatus(signed(packet({ ...event('group'), source: { type: 'group', userId: synthetic.user } },
+  await checkStatus(signed(packet({ ...event('group'), source: { type: 'group', groupId: 'unbound-group', userId: synthetic.user } },
     { ...event('unknown-user'), source: { type: 'user', userId: 'outside-list' } })), 200);
   assert.deepEqual(await probe(), { rows: [], drafts: [], proposals: 0, operations: [], archiveReceipts: [], alarm: null });
   console.log('PASS Web Crypto signature, raw byte limit, whitelist, and private routes');
@@ -1153,6 +1154,132 @@ const config :Workerd.Config = (
   assert.deepEqual(driveBinaryUploads().map(file => [file.metadata.parents, file.bytes]), [[['fixture-folder-registration'], bytes]]);
   assert.equal(modelRequests(), 0);
   console.log('PASS signed LINE registration deduplicates, stays private to its actor, and requires separate attachment approval');
+  await stop();
+
+  await start('attachment-api.capnp', groupState);
+  await drainDeliveries('line-api');
+  await checkStatus(fixture('attachment-cases', { method: 'POST' }), 204);
+  await checkStatus(fixture('attachment-cases', { method: 'POST', body: JSON.stringify('overflow') }), 204);
+  const group = (item, groupId = 'synthetic-group', userId = synthetic.user) => ({
+    ...item, timestamp: Date.now(), source: { type: 'group', groupId, userId },
+  });
+  const groupText = (id, message, groupId, userId) => group({
+    ...event(id, message), replyToken: 'fixture-reply-' + id,
+  }, groupId, userId);
+  const directText = (id, message, userId = synthetic.user) => ({
+    ...event(id, message), source: { type: 'user', userId }, replyToken: 'fixture-reply-' + id,
+  });
+  const handoffPattern = /\/\/(?:綁定群組|群組附件) ([a-f0-9]{24})/;
+  const groupPublic = id => {
+    const messages = lineMessagesFor(id);
+    assert.equal(messages.length, 1);
+    const [message] = messages;
+    assert.equal(message.type, 'text');
+    assert.equal(message.quickReply, undefined);
+    assert.doesNotMatch(message.text, /合成案件|合成附件\.pdf|case-[ab]|fixture-folder|Google Drive/);
+    return message.text;
+  };
+
+  const unbound = group(fileEvent('group-unbound'), 'group-unbound');
+  const unauthorised = group(fileEvent('group-nonlawyer'), 'synthetic-group', 'unverified-user');
+  const noActor = group(fileEvent('group-missing-user'));
+  delete noActor.source.userId;
+  const privateCommandInGroup = groupText('group-ignored-list', '//已登記案號');
+  await checkStatus(signed(packet(unauthorised, noActor, privateCommandInGroup)), 200);
+  const startGroup = groupText('group-start-a', '//群組綁定');
+  const startOther = groupText('group-start-other', '//群組綁定', 'synthetic-group', synthetic.otherUser);
+  const starting = await attachmentAction(unbound, startGroup, startOther);
+  assert.equal(draft(starting, 'group-unbound').kind, 'group-file-unavailable');
+  assert.deepEqual(lineFileReads(), []);
+  assert.ok(!starting.rows.some(row => ['group-nonlawyer', 'group-missing-user', 'group-ignored-list'].includes(row.webhookEventId)));
+  const [, codeA] = groupPublic('group-start-a').match(handoffPattern);
+  const [, codeOther] = groupPublic('group-start-other').match(handoffPattern);
+  const preBind = await attachmentAction(
+    directText('group-prepare-a', '//綁定群組 ' + codeA + ' case-a'),
+    directText('group-prepare-stolen', '//綁定群組 ' + codeA + ' case-private', synthetic.otherUser),
+    directText('group-prepare-forbidden', '//綁定群組 ' + codeOther + ' case-a', synthetic.otherUser),
+  );
+  assert.equal(draft(preBind, 'group-prepare-a').kind, 'group-binding-confirm');
+  assert.equal(draft(preBind, 'group-prepare-stolen').kind, 'unfinished');
+  assert.equal(draft(preBind, 'group-prepare-forbidden').kind, 'unfinished');
+  assert.match(lineMessage('group-prepare-a')?.text, /合成案件甲.*case-a/);
+  const [bindA] = actionsIn('group-prepare-a');
+  await checkStatus(signed(packet(group(drivePostback('group-bind-in-public', bindA.data)))), 200);
+  const untouched = await attachmentAction(group(fileEvent('group-before-confirm')));
+  assert.ok(!untouched.rows.some(row => row.webhookEventId === 'group-bind-in-public'));
+  assert.equal(draft(untouched, 'group-before-confirm').kind, 'group-file-unavailable');
+  assert.deepEqual(lineFileReads(), []);
+  const boundA = await attachmentAction(drivePostback('group-confirm-a', bindA.data),
+    drivePostback('group-confirm-a-repeat', bindA.data),
+    drivePostback('group-confirm-a-stolen', bindA.data, synthetic.otherUser));
+  assert.equal(draft(boundA, 'group-confirm-a').kind, 'group-bound');
+  assert.equal(draft(boundA, 'group-confirm-a-repeat').kind, 'group-bound');
+  assert.equal(draft(boundA, 'group-confirm-a-stolen').kind, 'unfinished');
+  assert.deepEqual(boundA.operations, []);
+
+  await attachmentAction(groupText('group-start-b', '//群組綁定'));
+  const [, codeB] = groupPublic('group-start-b').match(handoffPattern);
+  await attachmentAction(directText('group-prepare-b', '//綁定群組 ' + codeB + ' case-b'));
+  const [bindB] = actionsIn('group-prepare-b');
+  await attachmentAction(drivePostback('group-confirm-b', bindB.data));
+  await stop();
+
+  await start('attachment-api.capnp', groupState);
+  const fileInGroup = group(fileEvent('group-original'));
+  const notInScope = group(fileEvent('group-other-scope'), 'another-group');
+  const noGroupCaseAccess = group(fileEvent('group-other-lawyer'), 'synthetic-group', synthetic.otherUser);
+  const staleGroupFile = { ...group(fileEvent('group-late')), timestamp: Date.now() - 16 * 60_000 };
+  const stagedGroup = await attachmentAction(fileInGroup, notInScope, noGroupCaseAccess, staleGroupFile);
+  assert.equal(draft(stagedGroup, 'group-original').kind, 'group-handoff');
+  assert.equal(draft(stagedGroup, 'group-other-scope').kind, 'group-file-unavailable');
+  assert.equal(draft(stagedGroup, 'group-other-lawyer').kind, 'group-file-unavailable');
+  assert.equal(draft(stagedGroup, 'group-late').kind, 'group-file-unavailable');
+  assert.deepEqual(lineFileReads(), ['message-group-original']);
+  assert.deepEqual(stagedGroup.operations, []);
+  const [, fileCode] = groupPublic('group-original').match(handoffPattern);
+  const prompted = await attachmentAction(directText('group-take-file', '//群組附件 ' + fileCode),
+    directText('group-steal-file', '//群組附件 ' + fileCode, synthetic.otherUser));
+  assert.equal(draft(prompted, 'group-take-file').kind, 'attachment');
+  assert.equal(draft(prompted, 'group-steal-file').kind, 'unfinished');
+  assert.match(lineMessage('group-take-file')?.text, /請選擇這份群組附件要歸到哪個案件/);
+  const groupChoices = pickCards('group-take-file');
+  assert.deepEqual(groupChoices.map(card => card.detail), ['案號 case-a', '案號 case-b']);
+  const groupSelection = await attachmentAction(drivePostback('group-file-select', groupChoices[1].action.data));
+  assert.equal(draft(groupSelection, 'group-file-select').proposal.caseId, 'case-b');
+  assert.deepEqual(groupSelection.operations, []);
+  assert.deepEqual(driveBinaryUploads(), []);
+  const [groupApproval] = actionsIn('group-file-select');
+  await checkStatus(signed(packet(group(drivePostback('group-approve-in-public', groupApproval.data)))), 200);
+  const foreignApproval = await attachmentAction(drivePostback('group-approval-stolen', groupApproval.data, synthetic.otherUser));
+  assert.equal(draft(foreignApproval, 'group-approval-stolen').kind, 'unfinished');
+  assert.ok(!foreignApproval.rows.some(row => row.webhookEventId === 'group-approve-in-public'));
+  assert.deepEqual(foreignApproval.operations, []);
+  const groupApproved = await attachmentAction(drivePostback('group-file-approved', groupApproval.data),
+    drivePostback('group-file-approved-again', groupApproval.data));
+  assert.equal(groupApproved.operations.length, 1);
+  assert.equal(groupApproved.operations[0].state, 'succeeded');
+  assert.deepEqual(driveBinaryUploads().map(file => [file.metadata.parents, file.bytes]), [[['fixture-folder-b'], bytes]]);
+  assert.equal(lineMessage('group-file-approved')?.text, '歸檔已完成。');
+  await checkStatus(signed(packet({ ...fileInGroup, deliveryContext: { isRedelivery: true } })), 200);
+  assert.deepEqual(lineFileReads(), ['message-group-original']);
+
+  const withdrawnGroup = group(fileEvent('group-withdrawn'));
+  await attachmentAction(withdrawnGroup);
+  const [, withdrawnCode] = groupPublic('group-withdrawn').match(handoffPattern);
+  const otherGroupUnsend = group(unsendFile('group-withdraw-wrong-scope', withdrawnGroup), 'another-group');
+  delete otherGroupUnsend.source.userId;
+  await checkStatus(signed(packet(otherGroupUnsend)), 200);
+  const stillAvailable = await attachmentAction(directText('group-withdrawn-check', '//群組附件 ' + withdrawnCode));
+  assert.equal(draft(stillAvailable, 'group-withdrawn-check').kind, 'attachment');
+  const unsentInGroup = group(unsendFile('group-withdraw', withdrawnGroup), 'synthetic-group');
+  delete unsentInGroup.source.userId;
+  await checkStatus(signed(packet(unsentInGroup)), 200);
+  const removedGroup = await attachmentAction(directText('group-withdrawn-take', '//群組附件 ' + withdrawnCode));
+  assert.equal(draft(removedGroup, 'group-withdrawn-take').kind, 'unfinished');
+  assert.ok(!removedGroup.rows.some(row => row.webhookEventId === 'group-withdraw'));
+  assert.equal(driveBinaryUploads().length, 1);
+  assert.equal(modelRequests(), 0);
+  console.log('PASS group handoffs expose no case records publicly, require binding permission, clarify multiple cases, and archive after separate approval');
 } finally {
   await stop();
   const resolved = await realpath(sandbox);

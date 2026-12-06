@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { caseListPageSize } from './case-registry.js';
 import { archiveSelection, attachmentChoice, caseId, eventId, operation, proposal, source } from './domain.js';
 import { lineActionData } from './line-events.js';
+import { groupCode } from './line-groups.js';
 
 const button = z.object({ type: z.literal('postback'), label: z.string(), data: lineActionData });
 export type LineButton = z.infer<typeof button>;
@@ -11,6 +12,11 @@ export const replyDraft = z.discriminatedUnion('kind', [
     archiveCandidate: archiveSelection.pick({ caseId: true, sourceId: true, sourceVersion: true }).optional(),
     button: button.optional() }),
   z.object({ kind: z.literal('answer'), source }),
+  z.object({ kind: z.literal('group-handoff'), code: groupCode }),
+  z.object({ kind: z.literal('group-file-unavailable') }),
+  z.object({ kind: z.literal('group-command-help') }),
+  z.object({ kind: z.literal('group-binding-confirm'), code: groupCode, caseId, button }),
+  z.object({ kind: z.literal('group-bound'), code: groupCode, caseId }),
   z.object({ kind: z.literal('case-command-help'), issue: z.enum(['register-usage', 'list-usage', 'folder-unavailable']) }),
   z.object({ kind: z.literal('case-registered'), caseId }),
   z.object({ kind: z.literal('case-registration-confirm'), requestId: eventId, button }),
